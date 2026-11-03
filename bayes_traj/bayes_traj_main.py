@@ -129,7 +129,10 @@ def _structured_repeat_eligibility(mm, final_elbo, negative_steps):
             reasons.append('staged_D_not_in_final_phase')
     if strategy in ('estimate', 'staged'):
         try:
-            for tt in mm.target_names_:
+            for dd, tt in enumerate(mm.target_names_):
+                if hasattr(mm, '_ranef_ids_for_target') and \
+                   len(mm._ranef_ids_for_target(dd)) == 0:
+                    continue
                 cov = mm._get_structured_ranef_cov(tt)
                 if torch.any(~torch.isfinite(cov)):
                     reasons.append(f'nonfinite_D_{tt}')
@@ -181,6 +184,33 @@ def _expand_structured_prior_to_truncation(prior_data, old_k, new_k):
     prior_data['R'] = _pad_axis(prior_data['R'], new_k, 1, 0.0)
     return prior_data
 
+
+
+def _parse_target_predictor_specs(specs, valid_targets, option_name):
+    """Parse repeated TARGET:PRED1,PRED2 specifications.
+
+    An empty right-hand side is allowed and means an explicitly empty set.
+    Later repetitions for the same target replace earlier ones only if they
+    are identical; conflicting duplicate target specifications are rejected.
+    """
+    out = {}
+    if specs is None:
+        return out
+    for raw in specs:
+        if ':' not in raw:
+            raise ValueError(
+                f'{option_name} entries must have form TARGET:PRED1,PRED2; got {raw!r}')
+        target, rhs = raw.split(':', 1)
+        target = target.strip()
+        if target not in valid_targets:
+            raise ValueError(f'{option_name}: unknown target {target!r}')
+        preds = [x.strip() for x in rhs.split(',') if x.strip()]
+        if len(preds) != len(set(preds)):
+            raise ValueError(f'{option_name}: duplicate predictor for target {target}')
+        if target in out and out[target] != preds:
+            raise ValueError(f'{option_name}: conflicting duplicate specification for {target}')
+        out[target] = preds
+    return out
 
 def main():
     """
@@ -297,6 +327,24 @@ def main():
         indicated trajectory. Specify as a comma-separated tuple: target_name,\
         predictor_name,trajectory,mean,stdev. Multiple can be specified.',
         type=str, default=None, action='append', nargs='+')        
+    parser.add_argument('--target_traj_predictors', action='append', default=None,
+        metavar='TARGET:PRED1,PRED2',
+        help='Exact trajectory-specific predictor set for one target. Repeat '
+             'for multiple targets. If a target is named here or in '
+             '--target_shared_predictors, predictors omitted from both sets are '
+             'inactive for that target. Targets not named in either option use '
+             'the legacy prior-defined global partition.')
+    parser.add_argument('--target_shared_predictors', action='append', default=None,
+        metavar='TARGET:PRED1,PRED2',
+        help='Exact shared-across-trajectory predictor set for one target. '
+             'A predictor may be shared for one target and trajectory-specific '
+             'for another target.')
+    parser.add_argument('--target_ranefs', action='append', default=None,
+        metavar='TARGET:PRED1,PRED2',
+        help='Exact random-effect predictor set for one target in structured '
+             'mode. Use TARGET: with an empty right-hand side to disable random '
+             'effects for that target. Target-specific sets must be subsets of '
+             'the random-effect coordinates available in the prior.')
     parser.add_argument('-s', help='Number of samples to use when computing \
         WAIC2', type=int, default=100)
     parser.add_argument('--seed', help='Seed to use for WAIC2 \
@@ -356,6 +404,12 @@ def main():
     iters = int(op.iters)
     repeats = int(op.repeats)
     targets = op.targets.split(',')
+    target_traj_predictors = _parse_target_predictor_specs(
+        op.target_traj_predictors, targets, '--target_traj_predictors')
+    target_shared_predictors = _parse_target_predictor_specs(
+        op.target_shared_predictors, targets, '--target_shared_predictors')
+    target_ranef_predictors = _parse_target_predictor_specs(
+        op.target_ranefs, targets, '--target_ranefs')
     in_csv = op.in_csv
     prior = op.prior
     out_model = op.out_model
@@ -376,18 +430,29 @@ def main():
 
         preds_traj = get_pred_names_from_prior_info(prior_file_info)
 
-        shared_predictors = prior_file_info.get('shared_predictors', [])
-        if shared_predictors is None:
-            shared_predictors = []
+        legacy_shared_predictors = prior_file_info.get('shared_predictors', [])
+        if legacy_shared_predictors is None:
+            legacy_shared_predictors = []
+        legacy_shared_predictors = list(legacy_shared_predictors)
+        assert len(set(legacy_shared_predictors)) == len(legacy_shared_predictors),             'Duplicate shared predictors in prior file'
 
-        # preserve order and avoid duplicates
-        shared_predictors = list(shared_predictors)
-        assert len(set(shared_predictors)) == len(shared_predictors), \
-            "Duplicate shared predictors in prior file"
-        assert len(set(preds_traj).intersection(set(shared_predictors))) == 0, \
-            "Predictors cannot be both trajectory-specific and shared"
+        # Target-specific roles may require a predictor to have a shared
+        # coefficient for one target while remaining trajectory-specific for
+        # another. Keep the prior's legacy shared list separate so targets not
+        # explicitly overridden retain the original backbone partition.
+        shared_union = list(legacy_shared_predictors)
+        for names in target_shared_predictors.values():
+            for name in names:
+                if name not in shared_union:
+                    shared_union.append(name)
 
-        preds = preds_traj + shared_predictors
+        preds = list(preds_traj)
+        for name in shared_union:
+            if name not in preds:
+                preds.append(name)
+        # Shared coefficient storage follows design-matrix predictor order,
+        # matching MultDPRegression.shared_indices_.
+        shared_predictors = [p for p in preds if p in set(shared_union)]
 
         D = len(targets)
         M = len(preds)
@@ -452,12 +517,13 @@ def main():
                     np.asarray(ranef_indices_traj).astype(bool)
 
                 assert ranef_indices_traj.shape[0] == len(preds_traj), \
-                    "ranef_indices length does not match number of trajectory-specific predictors"
-
+                    'ranef_indices length does not match number of prior trajectory-specific predictors'
                 ranef_indices_full = np.zeros(len(preds), dtype=bool)
-                ranef_indices_full[:len(preds_traj)] = ranef_indices_traj
-
-                prior_data['ranef_indices'] = ranef_indices_full        
+                pred_to_m = {pred: m for m, pred in enumerate(preds)}
+                for ii, pred in enumerate(preds_traj):
+                    if ranef_indices_traj[ii]:
+                        ranef_indices_full[pred_to_m[pred]] = True
+                prior_data['ranef_indices'] = ranef_indices_full
             
         prior_data['alpha'] = prior_file_info['alpha']
         for (d, target) in enumerate(op.targets.split(',')):
@@ -471,40 +537,38 @@ def main():
                 prior_data['lambda_b'][d, :] = \
                     prior_file_info['lambda_b'][target]
 
-            for (m, pred) in enumerate(preds_traj):
-                prior_data['w_mu0'][m, d] = \
-                    prior_file_info['w_mu0'][target][pred]
-                prior_data['w_var0'][m, d] = \
-                    prior_file_info['w_var0'][target][pred]
-                if prior_data['w_mu'] is not None:
-                    prior_data['w_mu'][m, d, :] = \
-                        prior_file_info['w_mu'][pred][target]
-                if prior_data['w_var'] is not None:
-                    prior_data['w_var'][m, d, :] = \
-                        prior_file_info['w_var'][pred][target]
+            pred_to_m = {pred: m for m, pred in enumerate(preds)}
+            for pred in preds:
+                m = pred_to_m[pred]
+                if target in prior_file_info.get('w_mu0', {}) and \
+                   pred in prior_file_info['w_mu0'][target]:
+                    prior_data['w_mu0'][m, d] = prior_file_info['w_mu0'][target][pred]
+                    prior_data['w_var0'][m, d] = prior_file_info['w_var0'][target][pred]
+                else:
+                    prior_data['w_mu0'][m, d] = 0.0
+                    prior_data['w_var0'][m, d] = 1.0
+                if prior_data['w_mu'] is not None and \
+                   pred in prior_file_info.get('w_mu', {}) and \
+                   target in prior_file_info['w_mu'][pred]:
+                    prior_data['w_mu'][m, d, :] = prior_file_info['w_mu'][pred][target]
+                if prior_data['w_var'] is not None and \
+                   pred in prior_file_info.get('w_var', {}) and \
+                   target in prior_file_info['w_var'][pred]:
+                    prior_data['w_var'][m, d, :] = prior_file_info['w_var'][pred][target]
 
             for (j, pred) in enumerate(shared_predictors):
-                # legacy block gets benign defaults for shared predictors
-                m = len(preds_traj) + j
-                prior_data['w_mu0'][m, d] = 0.0
-                prior_data['w_var0'][m, d] = 1.0
-
-                # explicit shared prior block
                 if 'w_mu0_shared' in prior_file_info and \
                    target in prior_file_info['w_mu0_shared'] and \
                    pred in prior_file_info['w_mu0_shared'][target]:
-                    prior_data['w_mu0_shared'][j, d] = \
-                        prior_file_info['w_mu0_shared'][target][pred]
+                    prior_data['w_mu0_shared'][j, d] = prior_file_info['w_mu0_shared'][target][pred]
                 else:
                     prior_data['w_mu0_shared'][j, d] = 0.0
-
                 if 'w_var0_shared' in prior_file_info and \
                    target in prior_file_info['w_var0_shared'] and \
                    pred in prior_file_info['w_var0_shared'][target]:
-                    prior_data['w_var0_shared'][j, d] = \
-                        prior_file_info['w_var0_shared'][target][pred]
+                    prior_data['w_var0_shared'][j, d] = prior_file_info['w_var0_shared'][target][pred]
                 else:
-                    prior_data['w_var0_shared'][j, d] = 1.0            
+                    prior_data['w_var0_shared'][j, d] = 1.0
                     
     if op.alpha is not None:
         prior_data['alpha'] = float(op.alpha)
@@ -721,7 +785,10 @@ def main():
                    w_mu0_override=w_mu0_override,
                    w_var0_override=w_var0_override,
                    w_mu_fixed=w_mu_fixed,
-                   shared_predictor_names=shared_predictors,
+                   shared_predictor_names=legacy_shared_predictors,
+                   target_traj_predictors=(target_traj_predictors or None),
+                   target_shared_predictors=(target_shared_predictors or None),
+                   target_ranef_predictors=(target_ranef_predictors or None),
                    ranef_factorization=op.ranef_factorization,
                    ranef_cov_mode=op.ranef_cov_mode,
                    ranef_cov_min_eig=op.ranef_cov_min_eig,
