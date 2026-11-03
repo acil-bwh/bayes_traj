@@ -15,8 +15,8 @@ class _FakeBackboneModel:
         self.target_names_ = ['y1', 'y2']
         self.predictor_names_ = ['intercept', 'time']
         self.sig_trajs_ = torch.ones(4, dtype=torch.bool)
-        self.v_a_ = torch.ones(4, dtype=torch.float64)
-        self.v_b_ = torch.ones(4, dtype=torch.float64)
+        self.v_a_ = torch.tensor([11., 22., 33., 44.], dtype=torch.float64)
+        self.v_b_ = torch.tensor([101., 202., 303., 404.], dtype=torch.float64)
         self.alpha_ = 1.0
         # Row order intentionally differs from pandas GroupBy internal order.
         self.df_ = pd.DataFrame({
@@ -103,3 +103,20 @@ def test_group_id_alignment_accepts_integer_float_csv_equivalence():
 def test_missing_group_ids_are_rejected():
     with pytest.raises(ValueError, match='Missing group identifier'):
         _canonical_group_id(np.nan)
+
+
+def test_selected_R_and_traj_probs_preserve_source_component_columns():
+    prior = _make_prior_with_R()
+    # The selected/reportable source components are 0 and 2.  They must remain
+    # in columns 0 and 2 rather than being compacted to columns 0 and 1.
+    np.testing.assert_array_equal(prior['R_model_trajs'], np.array([0, 2]))
+    np.testing.assert_allclose(prior['traj_probs'], [0.4 / 0.9, 0.0, 0.5 / 0.9, 0.0])
+    np.testing.assert_allclose(prior['R_group'][:, 1], 0.0)
+    np.testing.assert_allclose(prior['R_group'][:, 3], 0.0)
+
+    # Full-K stick arrays are copied without reindexing.  Unique values make
+    # accidental K-column compaction detectable.
+    np.testing.assert_allclose(
+        np.asarray(prior['v_a'], dtype=float), [11., 22., 33., 44.])
+    np.testing.assert_allclose(
+        np.asarray(prior['v_b'], dtype=float), [101., 202., 303., 404.])

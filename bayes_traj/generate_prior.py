@@ -104,6 +104,17 @@ class PriorGenerator:
         self.prior_info_['R_groupby'] = None
         self.prior_info_['R_model_trajs'] = None
         self.prior_info_['R_storage_version'] = None
+        # Metadata for new-target initialization.  The default preserves the
+        # historical hard-MAP initialization behavior; callers may opt into
+        # responsibility-weighted initialization for targets absent from the
+        # source model.
+        self.new_target_init_mode_ = 'hard'
+        self.prior_info_['new_target_init_mode'] = 'hard'
+        self.prior_info_['new_target_init_diagnostics'] = {}
+        self.prior_info_['vague_new_target_priors'] = False
+        self.prior_info_['vague_new_target_coef_sd'] = None
+        self.prior_info_['vague_new_target_lambda_a0'] = None
+        self.prior_info_['vague_new_target_lambda_b0'] = None
 
         if shared_predictors is None:
             shared_predictors = []
@@ -382,6 +393,163 @@ class PriorGenerator:
 
         return compute_df_traj_data
 
+    def _is_new_model_target(self, target):
+        """Return True when ``target`` is absent from the source model."""
+        return self.mm_ is not None and target not in self.mm_.target_names_
+
+    def _selected_model_traj(self, traj):
+        selected = getattr(self, 'model_trajs_', None)
+        if selected is None:
+            return True
+        return int(traj) in set(np.asarray(selected, dtype=int).tolist())
+
+    @staticmethod
+    def _effective_sample_size(weights):
+        weights = np.asarray(weights, dtype=float)
+        weights = weights[np.isfinite(weights) & (weights > 0)]
+        if weights.size == 0:
+            return 0.0
+        denom = np.sum(weights**2)
+        if denom <= 0:
+            return 0.0
+        return float(np.sum(weights)**2 / denom)
+
+    def traj_prior_info_from_df_soft(self, target, traj):
+        """Initialize a new target from soft source-model responsibilities.
+
+        This routine sets *initial variational parameters* (``w_mu``, ``w_var``,
+        ``lambda_a``, ``lambda_b``) for a target that is not present in the
+        source model.  It does not set the corresponding prior hyperparameters
+        ``w_mu0``/``w_var0`` or ``lambda_a0``/``lambda_b0``.
+
+        The source responsibility for component ``traj`` is used as an
+        observation weight.  Because group responsibilities are repeated over
+        each group's rows, a subject contributes once per observed target visit,
+        which is the appropriate observation-level weighting for a longitudinal
+        target likelihood.
+        """
+        assert self.df_traj_data_ is not None, "df_traj_data_ is None"
+
+        # Components that have zero prior population mass are deliberately left
+        # uninitialized.  MultDPRegression.init_traj_params() will draw their
+        # new-target parameters from the broad hyperprior, preserving their
+        # ability to revive under structured DP inference without anchoring them
+        # to numerically tiny source responsibilities.
+        if not self._selected_model_traj(traj):
+            return
+
+        weight_col = f'traj_{int(traj)}'
+        if weight_col not in self.df_traj_data_.columns:
+            raise ValueError(
+                f'Soft new-target initialization requested, but {weight_col} '
+                'is absent from the model-augmented data')
+
+        cols = [target] + list(self.preds_) + [weight_col]
+        data = self.df_traj_data_[cols].copy()
+        valid = np.isfinite(pd.to_numeric(data[target], errors='coerce').values)
+        for pred in self.preds_:
+            valid &= np.isfinite(pd.to_numeric(data[pred], errors='coerce').values)
+        weights = pd.to_numeric(data[weight_col], errors='coerce').values.astype(float)
+        valid &= np.isfinite(weights) & (weights > 0)
+
+        n_obs = int(np.sum(valid))
+        weight_sum = float(np.sum(weights[valid])) if n_obs else 0.0
+        eff_n = self._effective_sample_size(weights[valid]) if n_obs else 0.0
+        diag = {
+            'n_obs': n_obs,
+            'weight_sum': weight_sum,
+            'effective_n': eff_n,
+            'weight_column': weight_col,
+            'status': 'not_fit',
+        }
+        self.prior_info_['new_target_init_diagnostics'].\
+            setdefault(target, {})[int(traj)] = diag
+
+        if n_obs == 0 or weight_sum <= 0:
+            diag['status'] = 'no_weighted_observations'
+            return
+
+        y = data.loc[valid, target].astype(float)
+        x = data.loc[valid, self.preds_].astype(float)
+        w = weights[valid]
+
+        # WLS uses the soft trajectory responsibility as the likelihood weight.
+        # statsmodels uses a pseudo-inverse for rank-deficient designs, which is
+        # useful for targets such as P1-only RV sphericity where time terms may
+        # contain no information.  We record rank explicitly for QC.
+        res_tmp = sm.WLS(y, x, weights=w, missing='drop').fit()
+        try:
+            robust = res_tmp.get_robustcov_results(cov_type='HC0')
+            bse = np.asarray(robust.bse, dtype=float)
+        except Exception:
+            bse = np.asarray(res_tmp.bse, dtype=float)
+
+        params = np.asarray(res_tmp.params, dtype=float)
+        rank = int(np.linalg.matrix_rank(np.asarray(x, dtype=float)))
+        diag['design_rank'] = rank
+        diag['num_predictors'] = int(len(self.preds_))
+
+        for i, m in enumerate(self.preds_):
+            if i < params.size and np.isfinite(params[i]):
+                self.prior_info_['w_mu'][m][target][traj] = params[i]
+            if i < bse.size and np.isfinite(bse[i]):
+                # This variance is only an initialization of q(w), not the
+                # coefficient prior variance.  Keep a tiny positive floor so a
+                # rank-deficient zero-information column does not start at an
+                # exactly degenerate variance.
+                self.prior_info_['w_var'][m][target][traj] = \
+                    max(float(bse[i]**2), 1e-8)
+
+        resid = np.asarray(res_tmp.resid, dtype=float)
+        finite_resid = np.isfinite(resid) & np.isfinite(w) & (w > 0)
+        if np.any(finite_resid):
+            ww = w[finite_resid]
+            rr = resid[finite_resid]
+            resid_var = float(np.sum(ww * rr**2) / np.sum(ww))
+            resid_var = max(resid_var, 1e-8)
+            gamma_mean = 1.0 / resid_var
+            gamma_var = 0.005  # historical initialization heuristic
+            self.prior_info_['lambda_b'][target][traj] = gamma_mean/gamma_var
+            self.prior_info_['lambda_a'][target][traj] = gamma_mean**2/gamma_var
+            diag['weighted_residual_variance'] = resid_var
+
+        diag['status'] = 'fit'
+
+    def apply_vague_new_target_priors(self, coef_sd=5.0,
+                                      lambda_a0=1.0, lambda_b0=1.0):
+        """Reset hyperpriors for source-model-absent continuous targets.
+
+        Intended for standardized new targets.  Initialization parameters may
+        still be informed by soft trajectory responsibilities; these hyperpriors
+        remain deliberately broad and centered at zero.
+        """
+        if self.mm_ is None:
+            raise ValueError('Vague new-target priors require a source model')
+        if coef_sd <= 0 or lambda_a0 <= 0 or lambda_b0 <= 0:
+            raise ValueError('Vague-prior scale/precision parameters must be positive')
+
+        new_targets = [t for t in self.targets_ if t not in self.mm_.target_names_]
+        for target in new_targets:
+            if self.df_data_ is not None:
+                vals = pd.to_numeric(self.df_data_[target], errors='coerce').dropna().values
+                if vals.size and set(np.unique(vals)).issubset({0.0, 1.0}):
+                    raise ValueError(
+                        '--vague_new_target_priors currently supports continuous '
+                        f'new targets only; {target} appears binary')
+            self.prior_info_['lambda_a0'][target] = float(lambda_a0)
+            self.prior_info_['lambda_b0'][target] = float(lambda_b0)
+            for pred in self.preds_:
+                self.prior_info_['w_mu0'][target][pred] = 0.0
+                self.prior_info_['w_var0'][target][pred] = float(coef_sd)**2
+            for pred in self.shared_predictors_:
+                self.prior_info_['w_mu0_shared'][target][pred] = 0.0
+                self.prior_info_['w_var0_shared'][target][pred] = float(coef_sd)**2
+
+        self.prior_info_['vague_new_target_priors'] = True
+        self.prior_info_['vague_new_target_coef_sd'] = float(coef_sd)
+        self.prior_info_['vague_new_target_lambda_a0'] = float(lambda_a0)
+        self.prior_info_['vague_new_target_lambda_b0'] = float(lambda_b0)
+
     def traj_prior_info_from_df(self, target, traj):
         """This function will compute prior information (w_mu, w_var, 
         lambda_a, lambda_b) for a specific trajectory based on data in the 
@@ -400,6 +568,10 @@ class PriorGenerator:
       
         """
         assert self.df_traj_data_ is not None, "df_traj_data_ is None"
+
+        if self.new_target_init_mode_ == 'soft' and \
+           self._is_new_model_target(target):
+            return self.traj_prior_info_from_df_soft(target, traj)
 
         indices = self.df_traj_data_['traj'].values == traj
 
@@ -750,7 +922,8 @@ class PriorGenerator:
         
         for tt in self.targets_:
             if self.mm_ is not None:
-                if set(self.preds_) == set(self.mm_.predictor_names_):
+                model_pred_set = set(self.preds_).union(set(self.shared_predictors_))
+                if model_pred_set == set(self.mm_.predictor_names_):
                     if tt in self.mm_.target_names_:
                         self.prior_info_from_model(tt)
                         for kk in range(self.K_):
@@ -890,6 +1063,20 @@ def main():
              'stored initialization is ignored by bayes_traj_main unless '
              '--use_prior_R is explicitly supplied, so the same prior can be '
              'reused on a new dataset.')
+    parser.add_argument('--new_target_init', choices=['hard', 'soft'],
+        default='hard',
+        help='Initialization for targets absent from --model when --in_data is '
+             'also supplied. hard preserves historical MAP-class OLS; soft '
+             'uses source-model trajectory responsibilities as WLS weights. '
+             'This changes initialization only, not the coefficient priors.')
+    parser.add_argument('--vague_new_target_priors', action='store_true',
+        help='For continuous targets absent from --model, reset coefficient '
+             'hyperpriors to zero mean with a broad common SD and residual '
+             'precision to Gamma(1,1). Intended for standardized new targets. '
+             'Soft/data-informed trajectory initialization is retained.')
+    parser.add_argument('--vague_new_target_coef_sd', type=float, default=5.0,
+        help='Coefficient prior SD used with --vague_new_target_priors '
+             '(default 5.0; variance 25).')
     parser.add_argument('--groupby', help='Column name in input data file \
         indicating those data instances that must be in the same trajectory. This \
         is typically a subject identifier (e.g. in the case of a longitudinal data \
@@ -919,7 +1106,9 @@ def main():
             "alpha  must be a positive real value"
         
     pg = PriorGenerator(targets, preds, ranefs, alpha=op.alpha,
-                        shared_predictors=shared_predictors)    
+                        shared_predictors=shared_predictors)
+    pg.new_target_init_mode_ = op.new_target_init
+    pg.prior_info_['new_target_init_mode'] = op.new_target_init
     
     #---------------------------------------------------------------------------
     # Set the number of trajs
@@ -963,7 +1152,11 @@ def main():
         print("Reading data...")
         pg.set_data(pd.read_csv(op.in_data), op.groupby)
 
-    pg.compute_prior_info()        
+    pg.compute_prior_info()
+    if op.vague_new_target_priors:
+        pg.apply_vague_new_target_priors(
+            coef_sd=op.vague_new_target_coef_sd,
+            lambda_a0=1.0, lambda_b0=1.0)
     prior_info = copy.deepcopy(pg.prior_info_)
     
     #---------------------------------------------------------------------------
