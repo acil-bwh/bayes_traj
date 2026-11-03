@@ -5,8 +5,8 @@ import pandas as pd
 import pytest
 import torch
 
-from generate_prior import PriorGenerator
-from bayes_traj_main import _align_prior_group_R, _canonical_group_id
+from bayes_traj.generate_prior import PriorGenerator
+from bayes_traj.bayes_traj_main import _align_prior_group_R, _canonical_group_id
 
 
 class _FakeBackboneModel:
