@@ -795,7 +795,17 @@ class MultDPRegression:
         if row_ids is None:
             row_ids = torch.ones(X.shape[0], dtype=torch.bool)
         n_rows = int(torch.sum(row_ids))
-        ranef_ids = self._ranef_ids_for_target(d)
+        # Historical models predate target-specific random-effect masks.
+        # Their likelihood/prediction path treated every stored coordinate of
+        # ``u_mu_`` as part of the random-effect contribution (coordinates not
+        # used as random effects were normally zero).  Preserve that behavior
+        # for old/manual objects.  Newly fitted models always carry the
+        # D x M target mask and therefore use only explicitly active random
+        # effects.
+        if getattr(self, 'target_ranef_predictor_mask_', None) is None:
+            ranef_ids = np.arange(self.M_, dtype=int)
+        else:
+            ranef_ids = self._ranef_ids_for_target(d)
         if (test_data or self.target_type_[d] != 'gaussian' or
             ('u_mu_' not in dir(self)) or self.u_mu_ is None or
             len(ranef_ids) == 0):
@@ -1509,8 +1519,13 @@ class MultDPRegression:
                 self.group_nobs_by_target_[dd].index_add_(0, g, ones)
 
             if q == 0:
-                self.G_r_r_by_target_[tt] = torch.zeros(
+                empty_holder = torch.zeros(
                     (self.G_, 0, 0), dtype=torch.float64)
+                self.G_r_r_by_target_[tt] = empty_holder
+                # Historical structured tests/code indexed this cache by
+                # integer target id.  Keep both aliases pointing to the same
+                # tensor while target-name lookup remains the canonical path.
+                self.G_r_r_by_target_[dd] = empty_holder
                 continue
 
             if self.Sig0_ is None or tt not in self.Sig0_:
@@ -1533,6 +1548,8 @@ class MultDPRegression:
             if len(g) > 0:
                 holder.index_add_(0, g, outer)
             self.G_r_r_by_target_[tt] = holder
+            # Backward-compatible integer target-id alias.
+            self.G_r_r_by_target_[dd] = holder
 
     def _get_structured_ranef_cov(self, target_name):
         if hasattr(self, 'ranef_cov_') and target_name in self.ranef_cov_:
