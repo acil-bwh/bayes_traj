@@ -212,6 +212,102 @@ def _parse_target_predictor_specs(specs, valid_targets, option_name):
         out[target] = preds
     return out
 
+def _canonical_group_id(value):
+    """Canonicalize group IDs for robust prior/data alignment.
+
+    Strings remain strings (apart from surrounding whitespace). Numeric integer
+    IDs align across int/float CSV representations. This is intentionally much
+    narrower than general type coercion so accidental ID collisions are caught.
+    """
+    if isinstance(value, np.generic):
+        value = value.item()
+    try:
+        is_missing = bool(pd.isna(value))
+    except (TypeError, ValueError):
+        is_missing = False
+    if is_missing:
+        raise ValueError('Missing group identifier encountered')
+    if isinstance(value, str):
+        return ('str', value.strip())
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return ('num', str(int(value)))
+    if isinstance(value, (float, np.floating)):
+        value = float(value)
+        if not np.isfinite(value):
+            raise ValueError('Non-finite numeric group identifier encountered')
+        if value.is_integer():
+            return ('num', str(int(value)))
+        return ('num', format(value, '.17g'))
+    return ('obj', str(value))
+
+
+def _align_prior_group_R(prior_file_info, df, groupby, K):
+    """Align stored group-level prior responsibilities to current rows.
+
+    The prior stores one responsibility vector per source-model group. This
+    routine requires exact subject coverage after canonical ID normalization and
+    expands each group vector to all of that subject's rows in ``df``. Extra
+    truncation components in the current fit are initialized at zero.
+    """
+    if groupby is None:
+        raise ValueError('--use_prior_R requires --groupby')
+    if groupby not in df.columns:
+        raise ValueError(
+            f'--use_prior_R groupby column {groupby!r} is absent from input data')
+
+    rg = prior_file_info.get('R_group', None)
+    group_ids = prior_file_info.get('R_group_ids', None)
+    if rg is None or group_ids is None:
+        raise ValueError(
+            '--use_prior_R requested, but prior has no ID-aligned R_group; '
+            'regenerate it with generate_prior.py --store_model_R')
+
+    rg = rg.detach().cpu().numpy() if torch.is_tensor(rg) else np.asarray(rg)
+    rg = np.asarray(rg, dtype=float)
+    group_ids = np.asarray(group_ids, dtype=object)
+    if rg.ndim != 2 or rg.shape[0] != len(group_ids):
+        raise ValueError('Prior R_group/R_group_ids dimensions are inconsistent')
+    if rg.shape[1] > int(K):
+        raise ValueError(
+            f'Prior R_group has K={rg.shape[1]} but current fit has K={K}')
+    if np.any(~np.isfinite(rg)) or np.any(rg < 0):
+        raise ValueError('Prior R_group contains invalid responsibility values')
+    row_sums = rg.sum(axis=1)
+    if np.max(np.abs(row_sums - 1.0)) > 1e-8:
+        raise ValueError('Prior R_group rows are not normalized')
+
+    keys = [_canonical_group_id(x) for x in group_ids]
+    if len(set(keys)) != len(keys):
+        raise ValueError('Prior R_group_ids are not unique after ID normalization')
+    lookup = {key: i for i, key in enumerate(keys)}
+
+    input_group_values = df[groupby].to_numpy()
+    input_keys = [_canonical_group_id(x) for x in input_group_values]
+    missing = sorted(
+        {str(input_group_values[i]) for i, key in enumerate(input_keys)
+         if key not in lookup})
+    if missing:
+        preview = ', '.join(missing[:5])
+        suffix = '' if len(missing) <= 5 else f' ... (+{len(missing)-5} more)'
+        raise ValueError(
+            '--use_prior_R requires every input group to exist in the source '
+            f'prior; missing {len(missing)} group(s): {preview}{suffix}. '
+            'For a new cohort, omit --use_prior_R.')
+
+    out = np.zeros((df.shape[0], int(K)), dtype=float)
+    source_k = rg.shape[1]
+    for i, key in enumerate(input_keys):
+        out[i, :source_k] = rg[lookup[key], :]
+
+    prior_groupby = prior_file_info.get('R_groupby', None)
+    if prior_groupby is not None and str(prior_groupby) != str(groupby):
+        warnings.warn(
+            f'Prior responsibilities were stored from groupby={prior_groupby!r} '
+            f'but current --groupby is {groupby!r}; alignment is proceeding by '
+            'the stored/current ID values.')
+    return out
+
+
 def main():
     """
     """
@@ -245,6 +341,10 @@ def main():
         type=str, default=None)
     parser.add_argument('--prior', help='Input pickle file containing prior \
         settings', metavar='<string>', required=True)
+    parser.add_argument('--use_prior_R', action='store_true',
+        help='Use an ID-aligned group-level responsibility initialization '
+             'stored in the prior (R_group/R_group_ids). This is opt-in: omit '
+             'the flag when applying the same prior to a new dataset.')
     parser.add_argument('--prec_prior_weight', help='Positive, floating point \
         value indicating how much weight to put on the prior over the residual \
         precisions. Values greater than 1 give more weight to the prior. \
@@ -613,6 +713,13 @@ def main():
         print("Warning: identified NaNs in predictor set. \
         Proceeding with non-NaN data")
         df = df.dropna(subset=preds).reset_index()
+
+    if op.use_prior_R:
+        prior_data['R'] = _align_prior_group_R(
+            prior_file_info, df, op.groupby, K)
+        print(
+            'Using ID-aligned prior responsibilities for '
+            f'{df[op.groupby].nunique()} groups / {df.shape[0]} rows.')
 
     #---------------------------------------------------------------------------
     # Get fixed values if any

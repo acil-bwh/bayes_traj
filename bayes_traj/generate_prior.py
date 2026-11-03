@@ -95,6 +95,15 @@ class PriorGenerator:
         self.prior_info_['ranef_indices'] = None        
         self.prior_info_['w_mu0_shared'] = {}
         self.prior_info_['w_var0_shared'] = {}
+        # Optional subject/group-level responsibility initialization copied
+        # from an input model. This is deliberately stored separately from the
+        # historical row-level ``R`` key so a prior remains portable to new
+        # datasets unless the fitting command explicitly opts into using it.
+        self.prior_info_['R_group'] = None
+        self.prior_info_['R_group_ids'] = None
+        self.prior_info_['R_groupby'] = None
+        self.prior_info_['R_model_trajs'] = None
+        self.prior_info_['R_storage_version'] = None
 
         if shared_predictors is None:
             shared_predictors = []
@@ -230,6 +239,80 @@ class PriorGenerator:
         df_traj_data_computed = self.update_df_traj_data()
         self.init_per_traj_params()
         
+    def store_model_group_responsibilities(self):
+        """Store ID-aligned group responsibilities from the input model.
+
+        Responsibilities are stored once per model group in the same internal
+        group order used by the fitted model, together with the corresponding
+        group identifiers. Only ``model_trajs_`` are retained and each row is
+        renormalized over those selected components. The stored matrix is an
+        *initialization artifact*, not a portable population prior; callers must
+        explicitly request its use when fitting the same subjects again.
+        """
+        if self.mm_ is None:
+            raise ValueError('Cannot store model responsibilities without a model')
+
+        mm = self.mm_
+        if hasattr(mm, '_get_group_responsibilities'):
+            rg = mm._get_group_responsibilities()
+        else:
+            # Historical fallback. Newer structured models should always use
+            # _get_group_responsibilities(), which is robust to group-order
+            # differences.
+            first = np.asarray(mm.group_first_index_).astype(bool)
+            rg = mm.R_[first, :]
+
+        if torch.is_tensor(rg):
+            rg = rg.detach().cpu().numpy()
+        rg = np.asarray(rg, dtype=float)
+        if rg.ndim != 2 or rg.shape[1] != int(mm.K_):
+            raise ValueError('Model group-responsibility matrix has invalid shape')
+
+        gb = getattr(mm, 'gb_', None)
+        if gb is None:
+            group_ids = np.arange(rg.shape[0], dtype=object)
+            groupby_name = None
+        else:
+            try:
+                group_ids = np.asarray(list(gb.groups.keys()), dtype=object)
+            except Exception as exc:
+                raise ValueError(
+                    'Unable to recover fitted-model group identifiers') from exc
+            groupby_name = getattr(gb, 'keys', None)
+            if callable(groupby_name):
+                try:
+                    groupby_name = groupby_name()
+                except Exception:
+                    groupby_name = None
+            if isinstance(groupby_name, (list, tuple)) and len(groupby_name) == 1:
+                groupby_name = groupby_name[0]
+            if not isinstance(groupby_name, str):
+                groupby_name = None
+
+        if len(group_ids) != rg.shape[0]:
+            raise ValueError(
+                'Model group identifiers are not aligned with group responsibilities')
+        if pd.Index(group_ids).has_duplicates:
+            raise ValueError('Model group identifiers are not unique')
+
+        keep = np.zeros(int(mm.K_), dtype=bool)
+        keep[np.asarray(self.model_trajs_, dtype=int)] = True
+        rg_selected = np.zeros_like(rg, dtype=float)
+        rg_selected[:, keep] = rg[:, keep]
+        denom = rg_selected.sum(axis=1, keepdims=True)
+        if np.any(~np.isfinite(denom)) or np.any(denom <= 0):
+            raise ValueError(
+                'At least one model group has zero/nonfinite responsibility '
+                'over selected prior trajectories')
+        rg_selected /= denom
+
+        self.prior_info_['R_group'] = rg_selected
+        self.prior_info_['R_group_ids'] = group_ids
+        self.prior_info_['R_groupby'] = groupby_name
+        self.prior_info_['R_model_trajs'] = \
+            np.asarray(self.model_trajs_, dtype=int).copy()
+        self.prior_info_['R_storage_version'] = 'group_aligned_v1'
+
     def set_data(self, df, groupby):
         """
         Parameters
@@ -801,6 +884,12 @@ def main():
         a model is specified, and specific trajectories are not specified with \
         this flag, posterior-reportable trajectories will be used for structured \
         DP models (historical active trajectories otherwise).', default=None)
+    parser.add_argument('--store_model_R', action='store_true',
+        help='When --model is supplied, store one posterior responsibility '
+             'vector per fitted-model group together with its group ID. The '
+             'stored initialization is ignored by bayes_traj_main unless '
+             '--use_prior_R is explicitly supplied, so the same prior can be '
+             'reused on a new dataset.')
     parser.add_argument('--groupby', help='Column name in input data file \
         indicating those data instances that must be in the same trajectory. This \
         is typically a subject identifier (e.g. in the case of a longitudinal data \
@@ -863,7 +952,12 @@ def main():
                 pg.set_model(mm, \
                     np.array(op.model_trajs.split(','), dtype='int'))
             else:
-                pg.set_model(mm)                    
+                pg.set_model(mm)
+            if op.store_model_R:
+                pg.store_model_group_responsibilities()
+
+    if op.store_model_R and op.model is None:
+        raise ValueError('--store_model_R requires --model')
 
     if op.in_data is not None:
         print("Reading data...")
