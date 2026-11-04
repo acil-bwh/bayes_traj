@@ -364,6 +364,10 @@ class MultDPRegression:
             getattr(mm, 'target_shared_predictor_mask_', None))
         self.target_ranef_predictor_mask_ = copy.deepcopy(
             getattr(mm, 'target_ranef_predictor_mask_', None))
+        self.freeze_target_names_ = copy.deepcopy(
+            getattr(mm, 'freeze_target_names_', []))
+        self.frozen_target_mask_ = copy.deepcopy(
+            getattr(mm, 'frozen_target_mask_', None))
         self.shared_indices_ = copy.deepcopy(
             getattr(mm, 'shared_indices_', np.array([], dtype=int)))
         self.traj_indices_ = copy.deepcopy(
@@ -866,6 +870,7 @@ class MultDPRegression:
             w_mu0_override=None, w_var0_override=None, w_mu_fixed=None,
             shared_predictor_names=None, target_traj_predictors=None,
             target_shared_predictors=None, target_ranef_predictors=None,
+            freeze_target_names=None,
             ranef_factorization='mean_field',
             ranef_cov_mode='fixed', ranef_cov_min_eig=1e-8,
             structured_tol_elbo_rel=None, structured_tol_r=1e-5,
@@ -1125,6 +1130,23 @@ class MultDPRegression:
         self.M_ = self.X_.shape[1]
         self.D_ = self.Y_.shape[1]
         self._configure_target_random_effects(target_ranef_predictors)
+
+        # Optional constrained-refinement mode: freeze global parameters for
+        # selected targets while still updating local random effects, mixture
+        # weights, and trajectory responsibilities.  This is intentionally
+        # target-level rather than coefficient-level so an imported backbone
+        # can be held fixed cleanly.
+        if freeze_target_names is None:
+            freeze_target_names = []
+        freeze_target_names = list(freeze_target_names)
+        unknown_frozen = sorted(set(freeze_target_names) - set(self.target_names_))
+        if unknown_frozen:
+            raise ValueError(
+                f'Unknown freeze_target_names: {unknown_frozen}')
+        self.freeze_target_names_ = freeze_target_names
+        self.frozen_target_mask_ = np.array(
+            [tt in set(freeze_target_names) for tt in self.target_names_],
+            dtype=bool)
         if lambda_a is not None:
             self.lambda_a_ = torch.from_numpy(lambda_a).double()
         else:
@@ -1957,6 +1979,11 @@ class MultDPRegression:
         active = np.where(self.sig_trajs_)[0]
         for dd, tt in enumerate(self.target_names_):
             if self.target_type_[dd] != 'gaussian':
+                continue
+            # Constrained refinement freezes imported target-level globals,
+            # including the random-effect covariance D.  Subject-local
+            # q(b_i | z_i=k) is still updated in update_u_structured().
+            if self._target_is_frozen(dd):
                 continue
             ranef_ids = self._ranef_ids_for_target(dd)
             if len(ranef_ids) == 0:
@@ -2887,6 +2914,10 @@ class MultDPRegression:
                                             self.w_mu_[:, d, k]), 2))
   
 
+    def _target_is_frozen(self, d):
+        mask = getattr(self, 'frozen_target_mask_', None)
+        return bool(mask is not None and len(mask) > d and mask[d])
+
     def update_w_gaussian(self):
         """Update Gaussian fixed effects using target-specific role masks."""
         mu0_eff = self.w_mu0_[:, :, None].expand(-1, -1, self.K_).clone()
@@ -2898,7 +2929,7 @@ class MultDPRegression:
         mu0_DIV_var0 = mu0_eff / var0_eff
 
         for d in range(self.D_):
-            if self.target_type_[d] != 'gaussian':
+            if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
                 continue
             non_nan_ids = ~torch.isnan(self.Y_[:, d])
             n_non_nan = int(torch.sum(non_nan_ids))
@@ -3046,7 +3077,7 @@ class MultDPRegression:
     def update_lambda(self):
         """Update Gaussian residual precisions using target-specific masks."""
         for d in range(self.D_):
-            if self.target_type_[d] != 'gaussian':
+            if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
                 continue
             non_nan = ~torch.isnan(self.Y_[:, d])
             self.lambda_a_[d, self.sig_trajs_] = self.lambda_a0_mod_[d, None] +                 0.5 * torch.sum(self.R_[:, self.sig_trajs_][non_nan, :], 0)[None, :]

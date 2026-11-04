@@ -445,6 +445,12 @@ def main():
              'mode. Use TARGET: with an empty right-hand side to disable random '
              'effects for that target. Target-specific sets must be subsets of '
              'the random-effect coordinates available in the prior.')
+    parser.add_argument('--freeze_targets', default=None, metavar='T1,T2',
+        help='Comma-separated targets whose imported global parameters are held '
+             'fixed during fitting. Fixed targets still update subject-local '
+             'random effects and contribute to trajectory responsibilities. '
+             'Use with --ranef_cov_mode fixed when the source random-effect '
+             'covariance should also remain frozen.')
     parser.add_argument('-s', help='Number of samples to use when computing \
         WAIC2', type=int, default=100)
     parser.add_argument('--seed', help='Seed to use for WAIC2 \
@@ -510,6 +516,11 @@ def main():
         op.target_shared_predictors, targets, '--target_shared_predictors')
     target_ranef_predictors = _parse_target_predictor_specs(
         op.target_ranefs, targets, '--target_ranefs')
+    freeze_target_names = [] if op.freeze_targets is None else [
+        x for x in op.freeze_targets.split(',') if x != '']
+    unknown_frozen = sorted(set(freeze_target_names) - set(targets))
+    if unknown_frozen:
+        raise ValueError(f'--freeze_targets contains unknown targets: {unknown_frozen}')
     in_csv = op.in_csv
     prior = op.prior
     out_model = op.out_model
@@ -661,12 +672,23 @@ def main():
                    target in prior_file_info['w_mu0_shared'] and \
                    pred in prior_file_info['w_mu0_shared'][target]:
                     prior_data['w_mu0_shared'][j, d] = prior_file_info['w_mu0_shared'][target][pred]
+                elif target in prior_file_info.get('w_mu0', {}) and \
+                     pred in prior_file_info['w_mu0'][target]:
+                    # A target-specific role override may promote a predictor
+                    # that was trajectory-specific in the prior to a shared
+                    # coefficient for this target. Preserve that target's
+                    # existing hyperprior rather than silently substituting the
+                    # generic N(0,1) shared default.
+                    prior_data['w_mu0_shared'][j, d] = prior_file_info['w_mu0'][target][pred]
                 else:
                     prior_data['w_mu0_shared'][j, d] = 0.0
                 if 'w_var0_shared' in prior_file_info and \
                    target in prior_file_info['w_var0_shared'] and \
                    pred in prior_file_info['w_var0_shared'][target]:
                     prior_data['w_var0_shared'][j, d] = prior_file_info['w_var0_shared'][target][pred]
+                elif target in prior_file_info.get('w_var0', {}) and \
+                     pred in prior_file_info['w_var0'][target]:
+                    prior_data['w_var0_shared'][j, d] = prior_file_info['w_var0'][target][pred]
                 else:
                     prior_data['w_var0_shared'][j, d] = 1.0
                     
@@ -896,6 +918,7 @@ def main():
                    target_traj_predictors=(target_traj_predictors or None),
                    target_shared_predictors=(target_shared_predictors or None),
                    target_ranef_predictors=(target_ranef_predictors or None),
+                   freeze_target_names=freeze_target_names,
                    ranef_factorization=op.ranef_factorization,
                    ranef_cov_mode=op.ranef_cov_mode,
                    ranef_cov_min_eig=op.ranef_cov_min_eig,

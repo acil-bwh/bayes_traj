@@ -639,9 +639,15 @@ class PriorGenerator:
             
         if self.prior_info_['ranefs'] is not None and \
            self.estimate_ranef_covmat_:
-            self.prior_info_['Sig0'] = \
-                self.ranef_covmat_from_model(self.mm_,
-                        self.prior_info_['ranefs'])
+            # Preserve any default/new-target covariance entries while
+            # replacing source-model targets with the fitted structured D.
+            # This is important when augmenting an existing model with sparse
+            # new targets whose random effects are disabled downstream.
+            model_sig0 = self.ranef_covmat_from_model(
+                self.mm_, self.prior_info_['ranefs'])
+            if self.prior_info_.get('Sig0') is None:
+                self.prior_info_['Sig0'] = {}
+            self.prior_info_['Sig0'].update(model_sig0)
         
     def prior_info_from_df_gaussians(self, target):
         """Computes w_mu0, w_var0, lambda_a0, lambda_b0
@@ -703,9 +709,20 @@ class PriorGenerator:
 
         if self.prior_info_['ranefs'] is not None and \
            self.estimate_ranef_covmat_:
-            self.prior_info_['Sig0'] = \
-                self.ranef_covmat_from_df(self.df_data_,
-                        self.prior_info_['ranefs'])            
+            # When augmenting a fitted model with a new target, do not let
+            # sparse new-target data overwrite the fitted random-effect
+            # covariance D copied from the source model. New targets retain
+            # their default Sig0 entry (and may disable random effects via the
+            # target-specific mask in bayes_traj_main). Data-only prior
+            # generation retains the historical covariance-estimation path.
+            is_new_model_target = (
+                self.mm_ is not None and target not in self.mm_.target_names_)
+            if not is_new_model_target:
+                data_sig0 = self.ranef_covmat_from_df(
+                    self.df_data_, self.prior_info_['ranefs'])
+                if self.prior_info_.get('Sig0') is None:
+                    self.prior_info_['Sig0'] = {}
+                self.prior_info_['Sig0'].update(data_sig0)
     
     def prior_info_from_model(self, target):
         """
