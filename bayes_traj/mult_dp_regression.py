@@ -2852,10 +2852,34 @@ class MultDPRegression:
 
         return torch.from_numpy(R).double()            
             
+    def _use_legacy_meanfield_updates(self):
+        """Return True for the historical mean-field/no-shared layout.
+
+        The original mean-field random-effect coordinate updates are retained
+        verbatim for strict backward compatibility.  The generalized Gaussian
+        helpers are needed only once shared/target-specific predictor roles are
+        active; structured random effects always use the structured path.
+        """
+        if getattr(self, 'ranef_factorization_', 'mean_field') != 'mean_field':
+            return False
+        if int(getattr(self, 'num_shared_preds_', 0) or 0) != 0:
+            return False
+        traj_mask = getattr(self, 'target_traj_predictor_mask_', None)
+        shared_mask = getattr(self, 'target_shared_predictor_mask_', None)
+        if shared_mask is not None and np.any(np.asarray(shared_mask, dtype=bool)):
+            return False
+        if traj_mask is not None:
+            tm = np.asarray(traj_mask, dtype=bool)
+            if tm.shape != (self.M_, self.D_) or not np.all(tm):
+                return False
+        return True
+
     def update_z(self, X, Y):
         """Update trajectory responsibilities."""
         if getattr(self, 'ranef_factorization_', 'mean_field') == 'structured':
             return self._update_z_structured_training()
+        if self._use_legacy_meanfield_updates():
+            return self.get_R_matrix_orig(df_helper=self.df_helper_)
         return self.get_R_matrix(df_helper=self.df_helper_)
 
     
@@ -3076,6 +3100,8 @@ class MultDPRegression:
 
     def update_lambda(self):
         """Update Gaussian residual precisions using target-specific masks."""
+        if self._use_legacy_meanfield_updates():
+            return self.update_lambda_orig()
         for d in range(self.D_):
             if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
                 continue
@@ -3177,6 +3203,8 @@ class MultDPRegression:
         """Updates the variational distribution over the random effects.
         Supports shared continuous fixed effects across trajectories.
         """
+        if self._use_legacy_meanfield_updates():
+            return self.update_u_orig()
         col_names = [f'col_{i}' for i in range(self.M_)]
     
         has_shared = hasattr(self, 'num_shared_preds_') and (self.num_shared_preds_ > 0)
@@ -4397,18 +4425,20 @@ class MultDPRegression:
         if self.w_mu_ is None:
             self.w_mu_ = w_mu_tmp
         else:
-            # Historical behavior randomizes coefficient means for components
-            # whose initial trajectory probability is zero. Preserve that
-            # behavior for ordinary targets, but not for constrained-refinement
-            # targets: a frozen target must retain the imported source-model
-            # coefficients for *all* K components, including currently dormant
-            # truncation components that could later revive.
-            zero_trajs = np.asarray(traj_probs) == 0
-            for d in range(self.D_):
-                if self._target_is_frozen(d):
-                    continue
-                self.w_mu_[:, d, zero_trajs] = \
-                    w_mu_tmp[:, d, zero_trajs].double()
+            zero_prob = np.asarray(traj_probs) == 0
+            frozen = getattr(self, 'frozen_target_mask_', None)
+            if frozen is None:
+                self.w_mu_[:, :, zero_prob] = \
+                    w_mu_tmp[:, :, zero_prob].double()
+            else:
+                frozen = np.asarray(frozen, dtype=bool)
+                # Preserve imported coefficient means for explicitly frozen
+                # targets even in dormant/zero-probability reserve components.
+                # Unfrozen targets retain the historical random initialization.
+                for d in range(self.D_):
+                    if not frozen[d]:
+                        self.w_mu_[:, d, zero_prob] = \
+                            w_mu_tmp[:, d, zero_prob].double()
             
         if self.lambda_a_ is None and self.lambda_b_ is None:
             if self.gb_ is not None:
