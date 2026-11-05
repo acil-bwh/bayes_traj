@@ -308,6 +308,89 @@ def _align_prior_group_R(prior_file_info, df, groupby, K):
     return out
 
 
+def _configure_resume_soft_thaw(mm, source_prior, target_names,
+                                sd_multiplier, sd_floor):
+    """Release trajectory coefficients only, anchored to source-model moments.
+
+    This is a regularized continuation, NOT a Bayesian update with an
+    independent prior: the source posterior reuses training observations.
+    Shared coefficients, Gaussian residual precisions, and random-effect
+    covariance remain at their Scenario-A/v311 values.
+    """
+    if not np.isfinite(sd_multiplier) or sd_multiplier <= 0:
+        raise ValueError('soft-thaw sd multiplier must be positive')
+    if not np.isfinite(sd_floor) or sd_floor <= 0:
+        raise ValueError('soft-thaw sd floor must be positive')
+    if len(target_names) != len(set(target_names)) or not target_names:
+        raise ValueError('soft-thaw target names must be unique and nonempty')
+    unknown = set(target_names) - set(mm.target_names_)
+    if unknown:
+        raise ValueError(f'Unknown soft-thaw targets: {sorted(unknown)}')
+    frozen = np.asarray(getattr(mm, 'frozen_target_mask_', []), dtype=bool)
+    if frozen.shape != (mm.D_,):
+        raise ValueError('Resume model does not have target-specific freeze masks')
+    shared_frozen = np.zeros(mm.D_, dtype=bool)
+    precision_frozen = np.zeros(mm.D_, dtype=bool)
+    override_mu = torch.full_like(mm.w_mu_, float('nan'))
+    override_var = torch.full_like(mm.w_mu_, float('nan'))
+    prior_probs = np.asarray(source_prior['traj_probs'], dtype=float)
+    if prior_probs.shape != (mm.K_,):
+        raise ValueError('Source prior has incompatible component ordering/K')
+    for name in target_names:
+        dd = mm.target_names_.index(name)
+        if not frozen[dd]:
+            raise ValueError(f'{name}: expected an explicitly frozen source target')
+        if mm.target_type_[dd] != 'gaussian':
+            raise ValueError(f'{name}: soft thaw requires Gaussian targets')
+        for mi in mm._traj_ids_for_target(dd):
+            predictor = mm.predictor_names_[mi]
+            try:
+                src_mu = np.asarray(source_prior['w_mu'][predictor][name], dtype=float)
+                src_var = np.asarray(source_prior['w_var'][predictor][name], dtype=float)
+            except KeyError as exc:
+                raise ValueError(f'Source prior is missing {name}:{predictor}') from exc
+            if (src_mu.shape != (mm.K_,) or src_var.shape != (mm.K_,) or
+                    not np.isfinite(src_mu).all() or
+                    not np.isfinite(src_var).all() or (src_var <= 0).any()):
+                raise ValueError(f'Invalid source coefficient moments for {name}:{predictor}')
+            current = mm.w_mu_[mi, dd, :].detach().cpu().numpy()
+            if not np.allclose(current[prior_probs > 0], src_mu[prior_probs > 0],
+                               atol=1e-5, rtol=1e-5):
+                raise ValueError(f'{name}:{predictor} differs from the source geometry; '
+                                 'check the A model and v311 prior match')
+            override_mu[mi, dd, :] = torch.as_tensor(src_mu, dtype=mm.w_mu_.dtype)
+            override_var[mi, dd, :] = torch.as_tensor(
+                np.maximum(sd_multiplier**2 * src_var, sd_floor**2),
+                dtype=mm.w_mu_.dtype)
+            # Original Scenario-A code could randomize dormant reserve slots;
+            # restore their v311 centers before any possibility of revival.
+            inactive = prior_probs == 0
+            mm.w_mu_[mi, dd, inactive] = torch.as_tensor(
+                src_mu[inactive], dtype=mm.w_mu_.dtype)
+            mm.w_var_[mi, dd, inactive] = torch.as_tensor(
+                src_var[inactive], dtype=mm.w_mu_.dtype)
+        frozen[dd] = False
+        shared_frozen[dd] = True
+        precision_frozen[dd] = True
+    mm.frozen_target_mask_ = frozen
+    mm.freeze_target_names_ = [tt for tt in mm.target_names_
+                               if tt not in target_names and
+                               mm.frozen_target_mask_[mm.target_names_.index(tt)]]
+    mm.frozen_shared_target_mask_ = shared_frozen
+    mm.frozen_precision_target_mask_ = precision_frozen
+    mm.w_mu0_override_ = override_mu
+    mm.w_var0_override_ = override_var
+    mm.soft_thaw_config_ = dict(targets=target_names,
+                                 source='v311_refinement_prior',
+                                 sd_multiplier=float(sd_multiplier),
+                                 sd_floor=float(sd_floor),
+                                 shared_frozen=True,
+                                 precision_frozen=True,
+                                 random_effect_covariance_frozen=True,
+                                 note='Regularized same-data continuation; not independent Bayesian prior')
+    return mm
+
+
 def main():
     """
     """
@@ -503,6 +586,16 @@ def main():
         help='When resuming a structured model, discard prior inference '
         'history and restart iteration numbering at zero. Model parameters '
         'are still continued from the saved state.')
+    parser.add_argument('--resume_soft_thaw_targets', default=None,
+        help='When resuming a frozen-target model, release only the selected '
+        'Gaussian targets trajectory-specific coefficients, with regularization '
+        'around their coefficient moments in --prior. Preserve their shared '
+        'clinical coefficients, residual precision, and random-effect covariance.')
+    parser.add_argument('--resume_soft_thaw_sd_multiplier', type=float, default=3.0,
+        help='Scale source coefficient posterior standard deviations for '
+        'regularized thaw (default 3).')
+    parser.add_argument('--resume_soft_thaw_sd_floor', type=float, default=0.05,
+        help='Minimum prior SD in model predictor units (default 0.05).')
 #    parser.add_argument('--use_pyro', help='Use Pyro for inference',
 #        action='store_true')
     
@@ -802,6 +895,10 @@ def main():
 
     structured_mode = op.ranef_factorization == 'structured'
     resume_mode = op.resume_model is not None
+    if op.resume_soft_thaw_targets is not None and not resume_mode:
+        raise ValueError('--resume_soft_thaw_targets requires --resume_model')
+    if op.resume_soft_thaw_targets is not None and (op.fix or op.soft_fix or op.freeze_targets):
+        raise ValueError('Soft thaw cannot be combined with --fix, --soft_fix, or --freeze_targets')
     if resume_mode and not structured_mode:
         raise ValueError('--resume_model requires --ranef_factorization structured')
     if resume_mode and repeats != 1:
@@ -836,6 +933,15 @@ def main():
             raise TypeError(
                 '--resume_model did not contain a MultDPRegression object')
         resume_mm = MultDPRegression(resume_obj)
+        if op.resume_soft_thaw_targets is not None:
+            if op.ranef_cov_mode != 'fixed':
+                raise ValueError('Soft thaw requires --ranef_cov_mode fixed')
+            thaw = [v.strip() for v in op.resume_soft_thaw_targets.split(',')]
+            _configure_resume_soft_thaw(
+                resume_mm, prior_file_info, thaw,
+                op.resume_soft_thaw_sd_multiplier,
+                op.resume_soft_thaw_sd_floor)
+            print('Regularized soft thaw: ' + ', '.join(thaw))
         if getattr(resume_mm, 'ranef_factorization_', None) != 'structured':
             raise ValueError('--resume_model is not a structured fit')
         if list(resume_mm.target_names_) != list(targets):

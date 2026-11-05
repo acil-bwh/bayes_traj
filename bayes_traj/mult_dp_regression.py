@@ -368,6 +368,13 @@ class MultDPRegression:
             getattr(mm, 'freeze_target_names_', []))
         self.frozen_target_mask_ = copy.deepcopy(
             getattr(mm, 'frozen_target_mask_', None))
+        # Selectively preserve other global parameters during soft thaw.
+        self.frozen_shared_target_mask_ = copy.deepcopy(
+            getattr(mm, 'frozen_shared_target_mask_', None))
+        self.frozen_precision_target_mask_ = copy.deepcopy(
+            getattr(mm, 'frozen_precision_target_mask_', None))
+        self.soft_thaw_config_ = copy.deepcopy(
+            getattr(mm, 'soft_thaw_config_', None))
         self.shared_indices_ = copy.deepcopy(
             getattr(mm, 'shared_indices_', np.array([], dtype=int)))
         self.traj_indices_ = copy.deepcopy(
@@ -2942,6 +2949,14 @@ class MultDPRegression:
         mask = getattr(self, 'frozen_target_mask_', None)
         return bool(mask is not None and len(mask) > d and mask[d])
 
+    def _shared_target_is_frozen(self, d):
+        mask = getattr(self, 'frozen_shared_target_mask_', None)
+        return bool(mask is not None and len(mask) > d and mask[d])
+
+    def _precision_target_is_frozen(self, d):
+        mask = getattr(self, 'frozen_precision_target_mask_', None)
+        return bool(mask is not None and len(mask) > d and mask[d])
+
     def update_w_gaussian(self):
         """Update Gaussian fixed effects using target-specific role masks."""
         mu0_eff = self.w_mu0_[:, :, None].expand(-1, -1, self.K_).clone()
@@ -2997,7 +3012,7 @@ class MultDPRegression:
 
             si = self._shared_predictor_ids_for_target(d)
             sp = self._shared_positions_for_target(d)
-            if len(si) > 0:
+            if len(si) > 0 and not self._shared_target_is_frozen(d):
                 if len(ti) > 0:
                     traj_terms = torch.matmul(
                         self.X_[non_nan_ids, :][:, ti],
@@ -3027,7 +3042,7 @@ class MultDPRegression:
                         self.w_var0_shared_[jj, d])
             # Inactive shared slots are harmless but keep them exactly at prior.
             inactive_sp = np.setdiff1d(np.arange(self.num_shared_preds_), sp)
-            if len(inactive_sp) > 0:
+            if len(inactive_sp) > 0 and not self._shared_target_is_frozen(d):
                 self.w_mu_shared_[inactive_sp, d] = self.w_mu0_shared_[inactive_sp, d]
                 self.w_var_shared_[inactive_sp, d] = self.w_var0_shared_[inactive_sp, d]
 
@@ -3103,7 +3118,9 @@ class MultDPRegression:
         if self._use_legacy_meanfield_updates():
             return self.update_lambda_orig()
         for d in range(self.D_):
-            if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
+            if (self.target_type_[d] != 'gaussian' or
+                    self._target_is_frozen(d) or
+                    self._precision_target_is_frozen(d)):
                 continue
             non_nan = ~torch.isnan(self.Y_[:, d])
             self.lambda_a_[d, self.sig_trajs_] = self.lambda_a0_mod_[d, None] +                 0.5 * torch.sum(self.R_[:, self.sig_trajs_][non_nan, :], 0)[None, :]
