@@ -119,3 +119,48 @@ def test_frozen_target_random_effect_covariance_is_not_reestimated():
     d0 = mm._get_structured_ranef_cov('y').clone()
     mm.update_ranef_covariance_structured()
     np.testing.assert_allclose(mm._get_structured_ranef_cov('y').numpy(), d0.numpy())
+
+
+def test_frozen_target_preserves_imported_coefficients_for_zero_probability_tail_components():
+    """Dormant K components must keep source-model coefficients when target is frozen."""
+    K = 4
+    w_mu0 = np.zeros((2, 2))
+    w_var0 = np.ones((2, 2))
+    lambda_a0 = np.ones(2)
+    lambda_b0 = np.ones(2)
+    mm = MultDPRegression(w_mu0, w_var0, lambda_a0, lambda_b0, 1.0, 1.0, K=K)
+    mm.N_ = 4
+    mm.M_ = 2
+    mm.D_ = 2
+    mm.K_ = K
+    mm.target_names_ = ['frozen', 'free']
+    mm.target_type_ = {0: 'gaussian', 1: 'gaussian'}
+    mm.num_binary_targets_ = 0
+    mm.freeze_target_names_ = ['frozen']
+    mm.frozen_target_mask_ = np.array([True, False], dtype=bool)
+    mm.sig_trajs_ = torch.ones(K, dtype=torch.bool)
+    mm.gb_ = None
+    mm.X_ = torch.ones((mm.N_, mm.M_), dtype=torch.float64)
+    mm.Y_ = torch.zeros((mm.N_, mm.D_), dtype=torch.float64)
+    mm.w_mu_ = torch.arange(2 * 2 * K, dtype=torch.float64).reshape(2, 2, K)
+    imported = mm.w_mu_.clone()
+    mm.w_var_ = torch.ones((2, 2, K), dtype=torch.float64)
+    mm.lambda_a_ = torch.ones((2, K), dtype=torch.float64)
+    mm.lambda_b_ = torch.ones((2, K), dtype=torch.float64)
+    mm.w_mu0_override_ = None
+    mm.w_var0_override_ = None
+    mm.has_shared_predictors_ = False
+    mm.shared_predictor_names_ = []
+    mm.shared_indices_ = np.array([], dtype=int)
+    mm.traj_indices_ = np.arange(mm.M_, dtype=int)
+    mm.num_shared_preds_ = 0
+    mm.num_traj_preds_ = mm.M_
+
+    np.random.seed(123)
+    traj_probs = np.array([0.6, 0.4, 0.0, 0.0])
+    mm.init_traj_params(traj_probs)
+
+    # Frozen target retains all imported columns, including the zero-probability tail.
+    np.testing.assert_allclose(mm.w_mu_[:, 0, :].numpy(), imported[:, 0, :].numpy())
+    # Legacy/free target still randomizes the dormant tail components.
+    assert not torch.allclose(mm.w_mu_[:, 1, 2:], imported[:, 1, 2:])

@@ -4397,8 +4397,18 @@ class MultDPRegression:
         if self.w_mu_ is None:
             self.w_mu_ = w_mu_tmp
         else:
-            self.w_mu_[:, :, traj_probs==0] = \
-                w_mu_tmp[:, :, traj_probs==0].double()
+            # Historical behavior randomizes coefficient means for components
+            # whose initial trajectory probability is zero. Preserve that
+            # behavior for ordinary targets, but not for constrained-refinement
+            # targets: a frozen target must retain the imported source-model
+            # coefficients for *all* K components, including currently dormant
+            # truncation components that could later revive.
+            zero_trajs = np.asarray(traj_probs) == 0
+            for d in range(self.D_):
+                if self._target_is_frozen(d):
+                    continue
+                self.w_mu_[:, d, zero_trajs] = \
+                    w_mu_tmp[:, d, zero_trajs].double()
             
         if self.lambda_a_ is None and self.lambda_b_ is None:
             if self.gb_ is not None:
