@@ -358,16 +358,6 @@ class MultDPRegression:
         self.df_helper_ = copy.deepcopy(getattr(mm, 'df_helper_', None))
         self.shared_predictor_names_ = copy.deepcopy(
             getattr(mm, 'shared_predictor_names_', []))
-        self.target_traj_predictor_mask_ = copy.deepcopy(
-            getattr(mm, 'target_traj_predictor_mask_', None))
-        self.target_shared_predictor_mask_ = copy.deepcopy(
-            getattr(mm, 'target_shared_predictor_mask_', None))
-        self.target_ranef_predictor_mask_ = copy.deepcopy(
-            getattr(mm, 'target_ranef_predictor_mask_', None))
-        self.freeze_target_names_ = copy.deepcopy(
-            getattr(mm, 'freeze_target_names_', []))
-        self.frozen_target_mask_ = copy.deepcopy(
-            getattr(mm, 'frozen_target_mask_', None))
         self.shared_indices_ = copy.deepcopy(
             getattr(mm, 'shared_indices_', np.array([], dtype=int)))
         self.traj_indices_ = copy.deepcopy(
@@ -376,8 +366,6 @@ class MultDPRegression:
                                          len(self.shared_indices_))
         self.num_traj_preds_ = getattr(mm, 'num_traj_preds_',
                                        len(self.traj_indices_))
-        self._shared_pos_by_predictor_ = {
-            int(m): j for j, m in enumerate(self.shared_indices_)}
         self.w_mu0_shared_ = copy.deepcopy(getattr(mm, 'w_mu0_shared_', None))
         self.w_var0_shared_ = copy.deepcopy(getattr(mm, 'w_var0_shared_', None))
         self.w_mu_shared_ = copy.deepcopy(getattr(mm, 'w_mu_shared_', None))
@@ -529,192 +517,55 @@ class MultDPRegression:
             
   
     def _set_predictor_partition(self, predictor_names,
-        shared_predictor_names=None, target_names=None,
-        target_traj_predictors=None, target_shared_predictors=None):
-        """Configure target-specific fixed-effect roles.
+        shared_predictor_names=None):
+        """Set predictor partition into shared and trajectory-specific blocks.
 
-        Backward-compatible default
-        ---------------------------
-        With no target-specific role dictionaries, predictors listed in
-        ``shared_predictor_names`` are shared across trajectories for every
-        target and all remaining predictors are trajectory-specific.
-
-        Target-specific mode
-        --------------------
-        ``target_traj_predictors`` and ``target_shared_predictors`` are
-        dictionaries mapping target name -> iterable of predictor names. If a
-        target appears in either dictionary, the union of the two lists is an
-        *exact* specification for that target: predictors not listed are
-        inactive for that target. A predictor may therefore be shared for one
-        target and trajectory-specific for another. The intercept may not be
-        shared.
+        Intercept remains trajectory-specific by convention.
+        Predictors are either shared or trajectory-specific, never both.
         """
-        self.predictor_names_ = list(predictor_names)
-        if target_names is None:
-            target_names = getattr(self, 'target_names_', None)
-        if target_names is None:
-            raise ValueError('target_names are required to configure predictor roles')
-        target_names = list(target_names)
-
+        self.predictor_names_ = predictor_names
+    
         if shared_predictor_names is None:
             shared_predictor_names = []
+    
+        # normalize to list
         shared_predictor_names = list(shared_predictor_names)
+
+        forbidden_intercept_names = {"Intercept", "intercept"}
+        overlap = forbidden_intercept_names.\
+            intersection(set(shared_predictor_names))
+        if len(overlap) > 0:
+            raise ValueError(
+                "Intercept must remain trajectory-specific; \
+                remove from shared_predictor_names: "
+                + str(list(overlap)))
+        
+        # check duplicates
         if len(shared_predictor_names) != len(set(shared_predictor_names)):
-            raise ValueError('shared_predictor_names contains duplicates')
+            raise ValueError("shared_predictor_names contains duplicates")
+    
+        predictor_name_set = set(predictor_names)
+        missing = [p for p in shared_predictor_names \
+                   if p not in predictor_name_set]
+        if len(missing) > 0:
+            raise ValueError(
+                "The following shared predictors are not in predictor_names: "
+                + str(missing))
+    
+        self.shared_predictor_names_ = shared_predictor_names
+        self.shared_indices_ = np.array(
+            [ii for ii, p in enumerate(predictor_names) \
+             if p in shared_predictor_names], dtype=int)
 
-        pred_set = set(self.predictor_names_)
-        missing = [x for x in shared_predictor_names if x not in pred_set]
-        if missing:
-            raise ValueError('Shared predictors not in predictor_names: ' + str(missing))
-
-        forbidden = {'Intercept', 'intercept'}
-        if forbidden.intersection(shared_predictor_names):
-            raise ValueError('Intercept must remain trajectory-specific')
-
-        target_traj_predictors = {} if target_traj_predictors is None else {
-            str(k): list(v) for k, v in target_traj_predictors.items()}
-        target_shared_predictors = {} if target_shared_predictors is None else {
-            str(k): list(v) for k, v in target_shared_predictors.items()}
-
-        unknown_targets = (set(target_traj_predictors) |
-                           set(target_shared_predictors)) - set(target_names)
-        if unknown_targets:
-            raise ValueError('Predictor roles specified for unknown targets: ' +
-                             str(sorted(unknown_targets)))
-
-        M = len(self.predictor_names_)
-        D = len(target_names)
-        traj_mask = np.zeros((M, D), dtype=bool)
-        shared_mask = np.zeros((M, D), dtype=bool)
-        name_to_idx = {x: i for i, x in enumerate(self.predictor_names_)}
-        legacy_shared = set(shared_predictor_names)
-
-        for d, target in enumerate(target_names):
-            explicit = (target in target_traj_predictors or
-                        target in target_shared_predictors)
-            if explicit:
-                traj_names = list(target_traj_predictors.get(target, []))
-                shared_names = list(target_shared_predictors.get(target, []))
-            else:
-                shared_names = list(shared_predictor_names)
-                traj_names = [x for x in self.predictor_names_
-                              if x not in legacy_shared]
-
-            if len(traj_names) != len(set(traj_names)):
-                raise ValueError(f'Duplicate trajectory predictors for target {target}')
-            if len(shared_names) != len(set(shared_names)):
-                raise ValueError(f'Duplicate shared predictors for target {target}')
-            overlap = set(traj_names).intersection(shared_names)
-            if overlap:
-                raise ValueError(
-                    f'Predictors cannot be both shared and trajectory-specific '
-                    f'within target {target}: {sorted(overlap)}')
-            if forbidden.intersection(shared_names):
-                raise ValueError(
-                    f'Intercept must remain trajectory-specific for target {target}')
-            missing = [x for x in traj_names + shared_names if x not in pred_set]
-            if missing:
-                raise ValueError(
-                    f'Unknown predictors for target {target}: {sorted(set(missing))}')
-
-            for name in traj_names:
-                traj_mask[name_to_idx[name], d] = True
-            for name in shared_names:
-                shared_mask[name_to_idx[name], d] = True
-
-        self.target_traj_predictor_mask_ = traj_mask
-        self.target_shared_predictor_mask_ = shared_mask
-
-        # Global blocks are unions over targets and may overlap. The overlap is
-        # intentional: e.g., time can be trajectory-specific for FEV1/FVC and
-        # shared for a qCT target.
-        self.traj_indices_ = np.where(np.any(traj_mask, axis=1))[0].astype(int)
-        self.shared_indices_ = np.where(np.any(shared_mask, axis=1))[0].astype(int)
-        self.shared_predictor_names_ = [self.predictor_names_[i]
-                                        for i in self.shared_indices_]
+        self.traj_indices_ = np.array(
+            [ii for ii, p in enumerate(predictor_names) \
+             if p not in shared_predictor_names], dtype=int)
+    
         self.num_shared_preds_ = len(self.shared_indices_)
         self.num_traj_preds_ = len(self.traj_indices_)
+    
         self.has_shared_predictors_ = self.num_shared_preds_ > 0
-        self._shared_pos_by_predictor_ = {
-            int(m): j for j, m in enumerate(self.shared_indices_)}
-
-    def _traj_ids_for_target(self, d):
-        mask = getattr(self, 'target_traj_predictor_mask_', None)
-        if mask is None:
-            return np.asarray(getattr(self, 'traj_indices_', np.arange(self.M_)),
-                              dtype=int)
-        return np.where(mask[:, d])[0].astype(int)
-
-    def _shared_predictor_ids_for_target(self, d):
-        mask = getattr(self, 'target_shared_predictor_mask_', None)
-        if mask is None:
-            return np.asarray(getattr(self, 'shared_indices_', []), dtype=int)
-        return np.where(mask[:, d])[0].astype(int)
-
-    def _shared_positions_for_target(self, d):
-        pred_ids = self._shared_predictor_ids_for_target(d)
-        lookup = getattr(self, '_shared_pos_by_predictor_', None)
-        if lookup is None:
-            lookup = {int(m): j for j, m in enumerate(self.shared_indices_)}
-        return np.asarray([lookup[int(m)] for m in pred_ids], dtype=int)
-
-    def _configure_target_random_effects(self, target_ranef_predictors=None):
-        """Create a D x M random-effect activation mask.
-
-        If no target-specific mapping is supplied, every target receives the
-        legacy/global ``ranef_indices_`` mask. A target present in the mapping
-        uses exactly the listed predictor names; an empty list means no random
-        effects for that target. Target-specific random effects are currently
-        supported by the structured factorization.
-        """
-        M, D = self.M_, self.D_
-        base = np.zeros(M, dtype=bool)
-        if getattr(self, 'ranef_indices_', None) is not None:
-            base = np.asarray(self.ranef_indices_).astype(bool)
-        mask = np.tile(base[None, :], (D, 1))
-
-        if target_ranef_predictors is not None:
-            mapping = {str(k): list(v) for k, v in target_ranef_predictors.items()}
-            unknown_targets = set(mapping) - set(self.target_names_)
-            if unknown_targets:
-                raise ValueError('Random effects specified for unknown targets: ' +
-                                 str(sorted(unknown_targets)))
-            name_to_idx = {x: i for i, x in enumerate(self.predictor_names_)}
-            for target, names in mapping.items():
-                d = self.target_names_.index(target)
-                if len(names) != len(set(names)):
-                    raise ValueError(f'Duplicate random-effect predictors for {target}')
-                missing = [x for x in names if x not in name_to_idx]
-                if missing:
-                    raise ValueError(
-                        f'Unknown random-effect predictors for target {target}: {missing}')
-                requested = np.zeros(M, dtype=bool)
-                for name in names:
-                    requested[name_to_idx[name]] = True
-                # For now the constructor-level mask defines the covariance
-                # coordinates available in Sig0. Target masks may turn those
-                # coordinates off, but not introduce new ones silently.
-                if np.any(requested & ~base):
-                    bad = [self.predictor_names_[i]
-                           for i in np.where(requested & ~base)[0]]
-                    raise ValueError(
-                        'Target-specific random effects must be a subset of the '
-                        f'configured prior random effects; unavailable: {bad}')
-                mask[d, :] = requested
-
-        self.target_ranef_predictor_mask_ = mask
-        # Keep ranef_indices_ as the union for backward-facing APIs/storage.
-        union = np.any(mask, axis=0)
-        self.ranef_indices_ = union if np.any(union) else None
-
-    def _ranef_ids_for_target(self, d):
-        mask = getattr(self, 'target_ranef_predictor_mask_', None)
-        if mask is not None:
-            return np.where(mask[d, :])[0].astype(int)
-        if getattr(self, 'ranef_indices_', None) is None:
-            return np.array([], dtype=int)
-        return np.where(np.asarray(self.ranef_indices_).astype(bool))[0].astype(int)
-
+  
     def _init_shared_continuous_params(self):
         """Initialize priors and posteriors for shared continuous coefficients."""
         M_shared = self.num_shared_preds_
@@ -769,56 +620,102 @@ class MultDPRegression:
         return X[:, self.traj_indices_]
 
     def _get_gaussian_shared_mean(self, X, d):
-        """Return active shared fixed-effect contribution for Gaussian target d."""
-        if self.target_type_[d] != 'gaussian':
+        """Return shared fixed-effect contribution for Gaussian target d.
+    
+        Parameters
+        ----------
+        X : torch.Tensor, shape (N, M)
+        d : int
+    
+        Returns
+        -------
+        out : torch.Tensor, shape (N,)
+        """
+        has_shared = hasattr(self, 'num_shared_preds_') and (self.num_shared_preds_ > 0)
+        if (not has_shared) or (self.target_type_[d] != 'gaussian'):
             return torch.zeros(X.shape[0], dtype=torch.float64)
-        pred_ids = self._shared_predictor_ids_for_target(d)
-        if len(pred_ids) == 0:
-            return torch.zeros(X.shape[0], dtype=torch.float64)
-        pos = self._shared_positions_for_target(d)
-        return torch.matmul(X[:, pred_ids], self.w_mu_shared_[pos, d])
+    
+        return torch.matmul(X[:, self.shared_indices_], self.w_mu_shared_[:, d])
 
     def _get_gaussian_traj_mean(self, X, d, traj_ids=None):
-        """Return active trajectory-specific fixed-effect contribution."""
+        """Return trajectory-specific fixed-effect contribution for Gaussian 
+        target d.
+    
+        Parameters
+        ----------
+        X : torch.Tensor, shape (N, M)
+        d : int
+        traj_ids : array-like or None
+    
+        Returns
+        -------
+        out : torch.Tensor, shape (N, K_sel)
+        """
         if traj_ids is None:
             traj_ids = np.arange(self.K_)
+    
         traj_ids = np.array(traj_ids)
+    
+        has_shared = hasattr(self, 'num_shared_preds_') \
+            and (self.num_shared_preds_ > 0)
+    
         if self.target_type_[d] != 'gaussian':
             return torch.matmul(X, self.w_mu_[:, d, traj_ids])
-        ids = self._traj_ids_for_target(d)
-        if len(ids) == 0:
-            return torch.zeros((X.shape[0], len(traj_ids)), dtype=torch.float64)
-        return torch.matmul(X[:, ids], self.w_mu_[ids, d, :][:, traj_ids])
+    
+        if has_shared:
+            return torch.matmul(
+                X[:, self.traj_indices_],
+                self.w_mu_[self.traj_indices_, d, :][:, traj_ids]
+            )
+        else:
+            return torch.matmul(X, self.w_mu_[:, d, traj_ids])
 
     def _get_gaussian_ranef_mean(self, X, d, traj_ids=None, row_ids=None,
                              test_data=False):
-        """Return target-specific random-effect contribution for Gaussian target d."""
+        """Return random-effect contribution for Gaussian target d.
+    
+        Parameters
+        ----------
+        X : torch.Tensor, shape (N, M)
+        d : int
+        traj_ids : array-like or None
+        row_ids : boolean array or None
+        test_data : bool
+    
+        Returns
+        -------
+        out : torch.Tensor, shape (N_sel, K_sel)
+        """
         if traj_ids is None:
             traj_ids = np.arange(self.K_)
         traj_ids = np.array(traj_ids)
+    
         if row_ids is None:
             row_ids = torch.ones(X.shape[0], dtype=torch.bool)
+    
         n_rows = int(torch.sum(row_ids))
-        # Historical models predate target-specific random-effect masks.
-        # Their likelihood/prediction path treated every stored coordinate of
-        # ``u_mu_`` as part of the random-effect contribution (coordinates not
-        # used as random effects were normally zero).  Preserve that behavior
-        # for old/manual objects.  Newly fitted models always carry the
-        # D x M target mask and therefore use only explicitly active random
-        # effects.
-        if getattr(self, 'target_ranef_predictor_mask_', None) is None:
-            ranef_ids = np.arange(self.M_, dtype=int)
-        else:
-            ranef_ids = self._ranef_ids_for_target(d)
-        if (test_data or self.target_type_[d] != 'gaussian' or
-            ('u_mu_' not in dir(self)) or self.u_mu_ is None or
-            len(ranef_ids) == 0):
+    
+        # No random effects in these cases
+        if test_data or self.target_type_[d] != 'gaussian' or \
+           ('u_mu_' not in dir(self)) or (self.u_mu_ is None):
             return torch.zeros(n_rows, len(traj_ids), dtype=torch.float64)
-        vals = self.u_mu_[self.N_to_G_index_map_, d, :, :][row_ids, :, :]
+    
+        # Backward-compatible behavior:
+        # if u_mu_ exists but ranef_indices_ is None, use all coordinates
+        if (not hasattr(self, 'ranef_indices_')) or (self.ranef_indices_ is None):
+            return torch.sum(
+                self.u_mu_[self.N_to_G_index_map_, d, :, :][row_ids, :, :] *
+                X[row_ids, :].unsqueeze(1),
+                dim=-1
+            )[:, traj_ids]
+    
+        # Standard masked random-effect behavior
         return torch.sum(
-            vals[:, :, ranef_ids] * X[row_ids, :][:, ranef_ids].unsqueeze(1),
-            dim=-1)[:, traj_ids]
-
+            self.u_mu_[self.N_to_G_index_map_, d, :, :][row_ids, :, :] *
+            X[row_ids, :].unsqueeze(1),
+            dim=-1
+        )[:, traj_ids]
+        
     def _get_gaussian_mean(self, X, d, traj_ids=None, row_ids=None,
                            test_data=False):
         """Return total Gaussian mean for target d.
@@ -842,36 +739,34 @@ class MultDPRegression:
         return shared + traj + ranef
 
     def recenter_random_effects(self):
-        group_weights = self._get_group_responsibilities()
+        if self.ranef_indices_ is None:
+            return
+    
+        ranef_ids = np.where(self.ranef_indices_)[0]
+        group_weights = self._get_group_responsibilities() 
+    
         for dd in range(self.D_):
             if self.target_type_[dd] != 'gaussian':
                 continue
-            ranef_ids = self._ranef_ids_for_target(dd)
-            if len(ranef_ids) == 0:
-                continue
+    
             plot_ids = self.get_reportable_trajectory_ids()
-            for kk in plot_ids:
+        for kk in plot_ids:
                 wk = group_weights[:, kk]
                 wk_sum = torch.sum(wk)
                 if wk_sum <= 0:
                     continue
+    
                 for ri in ranef_ids:
                     delta = torch.sum(wk * self.u_mu_[:, dd, kk, ri]) / wk_sum
                     self.u_mu_[:, dd, kk, ri] -= delta
-                    # Only a trajectory-specific fixed coefficient can absorb
-                    # the centering shift.
-                    if ri in set(self._traj_ids_for_target(dd).tolist()):
-                        self.w_mu_[ri, dd, kk] += delta
-
+                    self.w_mu_[ri, dd, kk] += delta
+    
     def fit(self, target_names, predictor_names, df, groupby=None, iters=100,
             R=None, traj_probs=None, traj_probs_weight=None, v_a=None,
             v_b=None, w_mu=None, w_var=None, lambda_a=None, lambda_b=None,
             verbose=False, weights_only=False, num_init_trajs=None,
             w_mu0_override=None, w_var0_override=None, w_mu_fixed=None,
-            shared_predictor_names=None, target_traj_predictors=None,
-            target_shared_predictors=None, target_ranef_predictors=None,
-            freeze_target_names=None,
-            ranef_factorization='mean_field',
+            shared_predictor_names=None, ranef_factorization='mean_field',
             ranef_cov_mode='fixed', ranef_cov_min_eig=1e-8,
             structured_tol_elbo_rel=None, structured_tol_r=1e-5,
             structured_tol_w=1e-5, structured_tol_lambda=1e-5,
@@ -1073,10 +968,6 @@ class MultDPRegression:
         if ranef_cov_warmup_iters < 0:
             raise ValueError("ranef_cov_warmup_iters must be >= 0")
 
-        if ranef_factorization == 'mean_field' and target_ranef_predictors is not None:
-            raise NotImplementedError(
-                'target-specific random-effect masks require structured factorization')
-
         self.ranef_factorization_ = ranef_factorization
         self.ranef_cov_strategy_ = ranef_cov_mode
         self.ranef_cov_stage_ = 'fixed' if ranef_cov_mode == 'staged' else ranef_cov_mode
@@ -1114,12 +1005,8 @@ class MultDPRegression:
         assert len(set(predictor_names)) == len(predictor_names), \
             "Duplicate predictor name found"
 
-        self._set_predictor_partition(
-            predictor_names=predictor_names,
-            shared_predictor_names=shared_predictor_names,
-            target_names=target_names,
-            target_traj_predictors=target_traj_predictors,
-            target_shared_predictors=target_shared_predictors)
+        self._set_predictor_partition(predictor_names=predictor_names,
+            shared_predictor_names=shared_predictor_names)
 
         assert self.w_mu0_.shape[0] == self.X_.shape[1], \
           "Dimension mismatch between mu_ and X_"
@@ -1129,24 +1016,6 @@ class MultDPRegression:
         self.N_ = self.X_.shape[0]
         self.M_ = self.X_.shape[1]
         self.D_ = self.Y_.shape[1]
-        self._configure_target_random_effects(target_ranef_predictors)
-
-        # Optional constrained-refinement mode: freeze global parameters for
-        # selected targets while still updating local random effects, mixture
-        # weights, and trajectory responsibilities.  This is intentionally
-        # target-level rather than coefficient-level so an imported backbone
-        # can be held fixed cleanly.
-        if freeze_target_names is None:
-            freeze_target_names = []
-        freeze_target_names = list(freeze_target_names)
-        unknown_frozen = sorted(set(freeze_target_names) - set(self.target_names_))
-        if unknown_frozen:
-            raise ValueError(
-                f'Unknown freeze_target_names: {unknown_frozen}')
-        self.freeze_target_names_ = freeze_target_names
-        self.frozen_target_mask_ = np.array(
-            [tt in set(freeze_target_names) for tt in self.target_names_],
-            dtype=bool)
         if lambda_a is not None:
             self.lambda_a_ = torch.from_numpy(lambda_a).double()
         else:
@@ -1163,11 +1032,11 @@ class MultDPRegression:
             self.w_mu_ = None
 
         if w_mu_fixed is not None:
-            self.fixed_ids_ = ~torch.isnan(w_mu_fixed)
-            self.w_mu_fixed_ = w_mu_fixed
-            self.w_var_fixed_ = \
-                torch.finfo(torch.float64).tiny*\
-                torch.ones([self.M_, self.D_, self.K_])
+            self.w_mu_fixed_ = w_mu_fixed.to(dtype=torch.float64)
+            self.fixed_ids_ = ~torch.isnan(self.w_mu_fixed_)
+            self.w_var_fixed_ = torch.full(
+                (self.M_, self.D_, self.K_),
+                torch.finfo(torch.float64).tiny, dtype=torch.float64)
 
         if w_mu0_override is not None:
             self.w_mu0_override_ = w_mu0_override
@@ -1238,11 +1107,8 @@ class MultDPRegression:
                 self.G_r_r_[ii, :, :] = torch.sum(X_outer[vv, :, :], axis=0)
 
             self.invSig0_ = {}
-            for dd, tt in enumerate(self.target_names_):
-                if len(self._ranef_ids_for_target(dd)) == 0:
-                    continue
-                cov = torch.as_tensor(self.Sig0_[tt], dtype=torch.float64)
-                self.invSig0_[tt] = torch.inverse(cov)
+            for tt in self.target_names_:
+                self.invSig0_[tt] = torch.inverse(self.Sig0_[tt])
                 
         # This is the random effects tensor. It will be used no matter what --
         # if random effects have been specified, it will be updated during
@@ -1281,13 +1147,12 @@ class MultDPRegression:
             if self.ranef_cov_strategy_ == 'staged':
                 self.ranef_cov_initial_ = {
                     tt: self._get_structured_ranef_cov(tt).clone().detach()
-                    for dd, tt in enumerate(self.target_names_)
-                    if len(self._ranef_ids_for_target(dd)) > 0}
+                    for tt in self.target_names_}
                 self.staged_covariance_diagnostics_ = {
                     'strategy': 'staged',
                     'initial_covariance': {
                         tt: self.ranef_cov_initial_[tt].detach().cpu().numpy().tolist()
-                        for tt in self.ranef_cov_initial_},
+                        for tt in self.target_names_},
                     'release_iteration': None,
                     'fixed_phase_final_elbo': None,
                     'final_stage': 'fixed',
@@ -1385,13 +1250,12 @@ class MultDPRegression:
                 self.ranef_cov_release_iteration_ = None
                 self.ranef_cov_initial_ = {
                     tt: self._get_structured_ranef_cov(tt).clone().detach()
-                    for dd, tt in enumerate(self.target_names_)
-                    if len(self._ranef_ids_for_target(dd)) > 0}
+                    for tt in self.target_names_}
                 self.staged_covariance_diagnostics_ = {
                     'strategy': 'staged',
                     'initial_covariance': {
                         tt: self.ranef_cov_initial_[tt].detach().cpu().numpy().tolist()
-                        for tt in self.ranef_cov_initial_},
+                        for tt in self.target_names_},
                     'release_iteration': None,
                     'fixed_phase_final_elbo': None,
                     'final_stage': 'fixed',
@@ -1522,56 +1386,41 @@ class MultDPRegression:
     # Structured Gaussian random-effect variational inference
     # ------------------------------------------------------------------
     def _initialize_structured_random_effect_state(self):
-        """Initialize target-specific structured random-effect state."""
+        """Initialize covariance state and outcome-specific group support.
+
+        ``Sig0_`` remains the user-supplied starting covariance for backward
+        compatibility. ``ranef_cov_`` is the covariance actually used by the
+        structured factorization and can optionally be updated during fitting.
+        """
         self.ranef_cov_ = {}
         self.inv_ranef_cov_ = {}
-        self.G_r_r_by_target_ = {}
-        self.group_nobs_by_target_ = torch.zeros(
-            (self.D_, self.G_), dtype=torch.float64)
-        group_index = torch.as_tensor(self.N_to_G_index_map_, dtype=torch.long)
-        union_ids = np.where(self.ranef_indices_)[0] if self.ranef_indices_ is not None else np.array([], dtype=int)
-
-        for dd, tt in enumerate(self.target_names_):
-            ranef_ids = self._ranef_ids_for_target(dd)
-            q = len(ranef_ids)
-            mask = ~torch.isnan(self.Y_[:, dd])
-            g = group_index[mask]
-            ones = torch.ones(int(torch.sum(mask)), dtype=torch.float64)
-            if len(g) > 0:
-                self.group_nobs_by_target_[dd].index_add_(0, g, ones)
-
-            if q == 0:
-                empty_holder = torch.zeros(
-                    (self.G_, 0, 0), dtype=torch.float64)
-                self.G_r_r_by_target_[tt] = empty_holder
-                # Historical structured tests/code indexed this cache by
-                # integer target id.  Keep both aliases pointing to the same
-                # tensor while target-name lookup remains the canonical path.
-                self.G_r_r_by_target_[dd] = empty_holder
-                continue
-
-            if self.Sig0_ is None or tt not in self.Sig0_:
-                raise ValueError(f'Missing random-effect covariance Sig0 for target {tt}')
+        for tt in self.target_names_:
             cov = self.Sig0_[tt]
-            cov = torch.as_tensor(cov, dtype=torch.float64).clone().detach()
-            if cov.shape == (len(union_ids), len(union_ids)) and q != len(union_ids):
-                pos = [int(np.where(union_ids == rid)[0][0]) for rid in ranef_ids]
-                cov = cov[np.ix_(pos, pos)]
-            if tuple(cov.shape) != (q, q):
-                raise ValueError(
-                    f'Sig0[{tt}] has shape {tuple(cov.shape)} but target requires {(q, q)}')
+            if not torch.is_tensor(cov):
+                cov = torch.tensor(cov, dtype=torch.float64)
+            else:
+                cov = cov.clone().detach().double()
+            # Cholesky is a stronger validation than a determinant check.
             torch.linalg.cholesky(cov)
             self.ranef_cov_[tt] = cov
             self.inv_ranef_cov_[tt] = torch.inverse(cov)
 
-            z = self.X_[mask, :][:, ranef_ids]
+        q = int(np.sum(self.ranef_indices_))
+        self.G_r_r_by_target_ = torch.zeros(
+            (self.D_, self.G_, q, q), dtype=torch.float64)
+        self.group_nobs_by_target_ = torch.zeros(
+            (self.D_, self.G_), dtype=torch.float64)
+        group_index = torch.as_tensor(
+            self.N_to_G_index_map_, dtype=torch.long)
+        z_all = self.X_[:, self.ranef_indices_]
+        for dd in range(self.D_):
+            mask = ~torch.isnan(self.Y_[:, dd])
+            g = group_index[mask]
+            z = z_all[mask]
+            ones = torch.ones(z.shape[0], dtype=torch.float64)
+            self.group_nobs_by_target_[dd].index_add_(0, g, ones)
             outer = torch.einsum('ni,nj->nij', z, z)
-            holder = torch.zeros((self.G_, q, q), dtype=torch.float64)
-            if len(g) > 0:
-                holder.index_add_(0, g, outer)
-            self.G_r_r_by_target_[tt] = holder
-            # Backward-compatible integer target-id alias.
-            self.G_r_r_by_target_[dd] = holder
+            self.G_r_r_by_target_[dd].index_add_(0, g, outer)
 
     def _get_structured_ranef_cov(self, target_name):
         if hasattr(self, 'ranef_cov_') and target_name in self.ranef_cov_:
@@ -1685,19 +1534,37 @@ class MultDPRegression:
         return out
 
     def _structured_new_data_local_state(self, df, gb_col=None):
-        """Compute class-conditional local states for new data with target masks."""
+        """Compute class-conditional local random-effect posteriors for new data.
+
+        Global trajectory parameters are never modified. The returned local
+        state is indexed in the new cohort's group order and can therefore be
+        used for strict external inference or for test-cohort prevalence
+        adaptation.
+        """
         if getattr(self, 'ranef_factorization_', 'mean_field') != 'structured':
-            raise RuntimeError('New-data local random-effect inference requires structured mode')
+            raise RuntimeError(
+                'New-data local random-effect inference requires structured mode')
         if self.num_binary_targets_ > 0:
-            raise NotImplementedError('Structured new-data inference currently supports Gaussian targets only')
-        missing_predictors = [c for c in self.predictor_names_ if c not in df.columns]
+            raise NotImplementedError(
+                'Structured new-data inference currently supports Gaussian targets only')
+        missing_predictors = [c for c in self.predictor_names_
+                              if c not in df.columns]
         if missing_predictors:
-            raise ValueError('New data are missing required predictor columns: ' + ', '.join(missing_predictors))
+            raise ValueError(
+                'New data are missing required predictor columns: ' +
+                ', '.join(missing_predictors))
+
         x = torch.tensor(df[self.predictor_names_].values, dtype=torch.float64)
+        # Targets are evidence, not design variables.  Permit an absent target
+        # column and treat it as entirely missing so a model with additional
+        # target dimensions can still be applied when only a subset is
+        # observed in a validation cohort.  This is particularly useful for
+        # forward-compatible multimodal models (e.g. future qCT targets).
         y_np = np.full((df.shape[0], self.D_), np.nan, dtype=float)
         for dd, target in enumerate(self.target_names_):
             if target in df.columns:
-                y_np[:, dd] = pd.to_numeric(df[target], errors='coerce').to_numpy(dtype=float)
+                y_np[:, dd] = pd.to_numeric(
+                    df[target], errors='coerce').to_numpy(dtype=float)
         y = torch.tensor(y_np, dtype=torch.float64)
         n = x.shape[0]
         if gb_col is None:
@@ -1712,78 +1579,89 @@ class MultDPRegression:
             group_labels = np.asarray(uniques)
             g_count = len(uniques)
 
+        if self.ranef_indices_ is None or np.sum(self.ranef_indices_) == 0:
+            raise RuntimeError(
+                'Structured new-data inference requires configured random effects')
+        ranef_ids = np.where(self.ranef_indices_)[0]
+        q = len(ranef_ids)
+        z_all = x[:, self.ranef_indices_]
         scores = torch.zeros((g_count, self.K_), dtype=torch.float64)
-        local_u_mu = torch.zeros((g_count, self.D_, self.K_, self.M_), dtype=torch.float64)
-        local_u_Sig = torch.zeros((g_count, self.D_, self.K_, self.M_, self.M_), dtype=torch.float64)
+        local_u_mu = torch.zeros(
+            (g_count, self.D_, self.K_, self.M_), dtype=torch.float64)
+        local_u_Sig = torch.zeros(
+            (g_count, self.D_, self.K_, self.M_, self.M_), dtype=torch.float64)
+        has_shared = hasattr(self, 'num_shared_preds_') and self.num_shared_preds_ > 0
 
         for dd, tt in enumerate(self.target_names_):
             mask = ~torch.isnan(y[:, dd])
-            xm, ym, gm = x[mask], y[mask, dd], group_index[mask]
+            xm = x[mask]
+            ym = y[mask, dd]
+            gm = group_index[mask]
+            zm = z_all[mask]
             shared_mean = self._get_gaussian_shared_mean(xm, dd)
             traj_mean = self._get_gaussian_traj_mean(xm, dd)
 
             shared_var = torch.zeros(xm.shape[0], dtype=torch.float64)
-            sp = self._shared_positions_for_target(dd)
-            si = self._shared_predictor_ids_for_target(dd)
-            if len(si) > 0:
+            if has_shared:
+                xs = xm[:, self.shared_indices_]
                 shared_var = torch.sum(
-                    xm[:, si] ** 2 * self.w_var_shared_[sp, dd].unsqueeze(0), dim=1)
-            ti = self._traj_ids_for_target(dd)
-            if len(ti) > 0:
+                    xs ** 2 * self.w_var_shared_[:, dd].unsqueeze(0), dim=1)
+            if has_shared:
+                xt = xm[:, self.traj_indices_]
+                wv = self.w_var_[self.traj_indices_, dd, :]
                 traj_var = torch.sum(
-                    xm[:, None, ti] ** 2 * self.w_var_[ti, dd, :].T[None, :, :], dim=2)
+                    xt[:, None, :] ** 2 * wv.T[None, :, :], dim=2)
             else:
-                traj_var = torch.zeros((xm.shape[0], self.K_), dtype=torch.float64)
+                traj_var = torch.sum(
+                    xm[:, None, :] ** 2 * self.w_var_[:, dd, :].T[None, :, :],
+                    dim=2)
 
-            ranef_ids = self._ranef_ids_for_target(dd)
-            q = len(ranef_ids)
-            if q > 0:
-                zm = xm[:, ranef_ids]
-                ztz = torch.zeros((g_count, q, q), dtype=torch.float64)
-                if zm.shape[0] > 0:
-                    ztz.index_add_(0, gm, torch.einsum('ni,nj->nij', zm, zm))
-                prior_cov = self._get_structured_ranef_cov(tt)
-                prior_inv = torch.inverse(prior_cov)
-            else:
-                zm = None
-                prior_cov = None
-                prior_inv = None
+            ztz = torch.zeros((g_count, q, q), dtype=torch.float64)
+            if zm.shape[0] > 0:
+                ztz.index_add_(0, gm, torch.einsum('ni,nj->nij', zm, zm))
+            prior_cov = self._get_structured_ranef_cov(tt)
+            prior_inv = torch.inverse(prior_cov)
 
             for kk in range(self.K_):
+                residual = ym - shared_mean - traj_mean[:, kk]
+                ztr = torch.zeros((g_count, q), dtype=torch.float64)
+                if zm.shape[0] > 0:
+                    ztr.index_add_(0, gm, zm * residual[:, None])
                 prec = self.lambda_a_[dd, kk] / self.lambda_b_[dd, kk]
-                if q > 0:
-                    residual = ym - shared_mean - traj_mean[:, kk]
-                    ztr = torch.zeros((g_count, q), dtype=torch.float64)
-                    if zm.shape[0] > 0:
-                        ztr.index_add_(0, gm, zm * residual[:, None])
-                    post_cov = torch.linalg.inv(prior_inv[None, :, :] + prec * ztz)
-                    post_mean = torch.einsum('gab,gb->ga', post_cov, prec * ztr)
-                    local_u_mu[:, dd, kk, ranef_ids] = post_mean
-                    for aa, ia in enumerate(ranef_ids):
-                        for bb, ib in enumerate(ranef_ids):
-                            local_u_Sig[:, dd, kk, ia, ib] = post_cov[:, aa, bb]
-                    bmean = torch.einsum('ni,ni->n', zm, post_mean[gm]) if xm.shape[0] else torch.zeros(0)
-                    bvar = torch.einsum('ni,nij,nj->n', zm, post_cov[gm], zm) if xm.shape[0] else torch.zeros(0)
-                    kl = self._gaussian_kl_zero_mean_prior(post_mean, post_cov, prior_cov)
-                else:
-                    bmean = torch.zeros(xm.shape[0], dtype=torch.float64)
-                    bvar = torch.zeros(xm.shape[0], dtype=torch.float64)
-                    kl = torch.zeros(g_count, dtype=torch.float64)
+                post_cov = torch.linalg.inv(
+                    prior_inv[None, :, :] + prec * ztz)
+                post_mean = torch.einsum(
+                    'gab,gb->ga', post_cov, prec * ztr)
+
+                local_u_mu[:, dd, kk, ranef_ids] = post_mean
+                for aa, ia in enumerate(ranef_ids):
+                    for bb, ib in enumerate(ranef_ids):
+                        local_u_Sig[:, dd, kk, ia, ib] = post_cov[:, aa, bb]
 
                 if xm.shape[0] > 0:
+                    bmean = torch.einsum('ni,ni->n', zm, post_mean[gm])
+                    bvar = torch.einsum('ni,nij,nj->n', zm, post_cov[gm], zm)
                     resid2 = ym - shared_mean - traj_mean[:, kk] - bmean
                     esq = resid2 ** 2 + shared_var + traj_var[:, kk] + bvar
-                    eloglam = torch.digamma(self.lambda_a_[dd, kk]) - torch.log(self.lambda_b_[dd, kk])
-                    row_ll = 0.5 * (eloglam - np.log(2 * np.pi)) - 0.5 * prec * esq
+                    eloglam = torch.digamma(self.lambda_a_[dd, kk]) -                         torch.log(self.lambda_b_[dd, kk])
+                    row_ll = 0.5 * (eloglam - np.log(2 * np.pi)) -                         0.5 * prec * esq
                     grouped = torch.zeros(g_count, dtype=torch.float64)
                     grouped.index_add_(0, gm, row_ll)
                 else:
                     grouped = torch.zeros(g_count, dtype=torch.float64)
+                kl = self._gaussian_kl_zero_mean_prior(
+                    post_mean, post_cov, prior_cov)
                 scores[:, kk] += grouped - kl
 
-        return {'group_scores': scores, 'group_index': group_index,
-                'group_labels': group_labels, 'u_mu': local_u_mu,
-                'u_Sig': local_u_Sig, 'X': x, 'Y': y}
+        return {
+            'group_scores': scores,
+            'group_index': group_index,
+            'group_labels': group_labels,
+            'u_mu': local_u_mu,
+            'u_Sig': local_u_Sig,
+            'X': x,
+            'Y': y,
+        }
 
     def infer_new_data(self, df, gb_col=None, mode='strict', max_iters=100,
                        tol=1e-8, return_random_effects=True):
@@ -1904,9 +1782,6 @@ class MultDPRegression:
             result['u_mu_marginal'] = marginal_mu
             result['u_Sig_marginal'] = marginal_sig
             result['ranef_indices'] = np.where(self.ranef_indices_)[0].astype(int)
-            result['target_ranef_predictors'] = {
-                tt: [self.predictor_names_[ii] for ii in self._ranef_ids_for_target(dd)]
-                for dd, tt in enumerate(self.target_names_)}
             result['ranef_predictor_names'] = [
                 self.predictor_names_[ii]
                 for ii in result['ranef_indices']]
@@ -1939,64 +1814,79 @@ class MultDPRegression:
         return 0.5 * (tr + quad - q + logdet_d - logdet_s)
 
     def update_u_structured(self):
-        """Update q(b_i | z_i=k) with target-specific random-effect masks."""
-        group_index_all = torch.as_tensor(self.N_to_G_index_map_, dtype=torch.long)
+        """Update q(b_i | z_i=k) without responsibility attenuation.
+
+        This is the key structured-factorization difference from the historical
+        ``update_u`` implementation: the local posterior asks what random effect
+        is supported *conditional on class k*. Class uncertainty is handled in
+        the responsibility update, not by multiplying the random-effect
+        likelihood by r_ik.
+        """
+        if self.ranef_indices_ is None:
+            return
+        ranef_ids = np.where(self.ranef_indices_)[0]
+        group_index_all = torch.as_tensor(
+            self.N_to_G_index_map_, dtype=torch.long)
+
         for dd, tt in enumerate(self.target_names_):
             if self.target_type_[dd] != 'gaussian':
                 continue
-            ranef_ids = self._ranef_ids_for_target(dd)
-            # Always clear this target so disabled coordinates cannot leak.
-            self.u_mu_[:, dd, :, :] = 0.0
-            self.u_Sig_[:, dd, :, :, :] = 1e-20
-            if len(ranef_ids) == 0:
-                continue
             mask = ~torch.isnan(self.Y_[:, dd])
             x = self.X_[mask, :]
-            z = x[:, ranef_ids]
+            z = x[:, self.ranef_indices_]
             y = self.Y_[mask, dd]
             g = group_index_all[mask]
             shared = self._get_gaussian_shared_mean(x, dd)
             traj = self._get_gaussian_traj_mean(x, dd)
             prior_inv = torch.inverse(self._get_structured_ranef_cov(tt))
+
             for kk in np.where(self.sig_trajs_)[0]:
                 residual = y - shared - traj[:, kk]
                 ztr = torch.zeros((self.G_, len(ranef_ids)), dtype=torch.float64)
                 ztr.index_add_(0, g, z * residual[:, None])
                 precision = self.lambda_a_[dd, kk] / self.lambda_b_[dd, kk]
-                post_prec = prior_inv[None, :, :] + precision * self.G_r_r_by_target_[tt]
+                post_prec = prior_inv[None, :, :] + \
+                    precision * self.G_r_r_by_target_[dd]
                 post_cov = torch.linalg.inv(post_prec)
-                post_mean = torch.einsum('gab,gb->ga', post_cov, precision * ztr)
+                post_mean = torch.einsum(
+                    'gab,gb->ga', post_cov, precision * ztr)
+
+                self.u_mu_[:, dd, kk, :] = 0.0
                 self.u_mu_[:, dd, kk, ranef_ids] = post_mean
+                # Keep non-random coordinates effectively zero variance while
+                # writing the full random-effect covariance block explicitly.
+                self.u_Sig_[:, dd, kk, :, :] = 1e-20
                 u_slice = self.u_Sig_[:, dd, kk, ranef_ids, :]
                 u_slice[:, :, ranef_ids] = post_cov
                 self.u_Sig_[:, dd, kk, ranef_ids, :] = u_slice
 
     def update_ranef_covariance_structured(self):
-        """Estimate one covariance per Gaussian target using its active random effects."""
+        """Estimate one common random-effect covariance per Gaussian outcome.
+
+        The point update is E[b b^T] averaged over subjects and classes using
+        q(z_i=k). Subjects with no observation for an outcome are excluded from
+        that outcome's update. A minimum eigenvalue is imposed for numerical
+        stability. ``Sig0_`` is left unchanged as the initialization record.
+        """
         if getattr(self, 'ranef_cov_mode_', 'fixed') != 'estimate':
             return
+        ranef_ids = np.where(self.ranef_indices_)[0]
         r_group = self._get_group_responsibilities()
         active = np.where(self.sig_trajs_)[0]
         for dd, tt in enumerate(self.target_names_):
             if self.target_type_[dd] != 'gaussian':
                 continue
-            # Constrained refinement freezes imported target-level globals,
-            # including the random-effect covariance D.  Subject-local
-            # q(b_i | z_i=k) is still updated in update_u_structured().
-            if self._target_is_frozen(dd):
-                continue
-            ranef_ids = self._ranef_ids_for_target(dd)
-            if len(ranef_ids) == 0:
-                continue
             observed = self.group_nobs_by_target_[dd] > 0
             if torch.sum(observed) == 0:
                 continue
-            numer = torch.zeros((len(ranef_ids), len(ranef_ids)), dtype=torch.float64)
+            numer = torch.zeros(
+                (len(ranef_ids), len(ranef_ids)), dtype=torch.float64)
             denom = torch.tensor(0.0, dtype=torch.float64)
             for kk in active:
                 w = r_group[:, kk] * observed.double()
                 mean = self.u_mu_[:, dd, kk, ranef_ids]
-                cov = self.u_Sig_[:, dd, kk, :, :][:, ranef_ids, :][:, :, ranef_ids]
+                cov = self.u_Sig_[:, dd, kk, :, :][
+                    :, ranef_ids, :][:, :, ranef_ids]
                 second = cov + torch.einsum('gi,gj->gij', mean, mean)
                 numer += torch.sum(w[:, None, None] * second, dim=0)
                 denom += torch.sum(w)
@@ -2011,56 +1901,66 @@ class MultDPRegression:
             self.inv_ranef_cov_[tt] = torch.inverse(cov_new)
 
     def _structured_training_local_scores(self):
-        """Return G x K local Gaussian evidence using target-specific masks."""
+        """Return G x K local Gaussian evidence including random-effect KL."""
         scores = torch.zeros((self.G_, self.K_), dtype=torch.float64)
-        group_index_all = torch.as_tensor(self.N_to_G_index_map_, dtype=torch.long)
+        group_index_all = torch.as_tensor(
+            self.N_to_G_index_map_, dtype=torch.long)
+        has_shared = hasattr(self, 'num_shared_preds_') and \
+            self.num_shared_preds_ > 0
         active = np.where(self.sig_trajs_)[0]
+        ranef_ids = np.where(self.ranef_indices_)[0]
+
         for dd, tt in enumerate(self.target_names_):
             if self.target_type_[dd] != 'gaussian':
-                raise NotImplementedError('Structured local scores currently support Gaussian targets only')
+                raise NotImplementedError(
+                    "Structured local scores currently support Gaussian targets only")
             mask = ~torch.isnan(self.Y_[:, dd])
             x = self.X_[mask, :]
             y = self.Y_[mask, dd]
             g = group_index_all[mask]
+
             shared_mean = self._get_gaussian_shared_mean(x, dd)
             traj_mean = self._get_gaussian_traj_mean(x, dd)
             ranef_mean = self._get_gaussian_ranef_mean(
-                self.X_, dd, traj_ids=np.arange(self.K_), row_ids=mask, test_data=False)
+                self.X_, dd, traj_ids=np.arange(self.K_),
+                row_ids=mask, test_data=False)
 
-            sp = self._shared_positions_for_target(dd)
-            si = self._shared_predictor_ids_for_target(dd)
             shared_var = torch.zeros(x.shape[0], dtype=torch.float64)
-            if len(si) > 0:
-                shared_var = torch.sum(x[:, si] ** 2 * self.w_var_shared_[sp, dd].unsqueeze(0), dim=1)
-            ti = self._traj_ids_for_target(dd)
-            if len(ti) > 0:
+            if has_shared:
+                xs = x[:, self.shared_indices_]
+                shared_var = torch.sum(
+                    xs ** 2 * self.w_var_shared_[:, dd].unsqueeze(0), dim=1)
+            if has_shared:
+                xt = x[:, self.traj_indices_]
+                wv = self.w_var_[self.traj_indices_, dd, :]
                 traj_var = torch.sum(
-                    x[:, None, ti] ** 2 * self.w_var_[ti, dd, :].T[None, :, :], dim=2)
+                    xt[:, None, :] ** 2 * wv.T[None, :, :], dim=2)
             else:
-                traj_var = torch.zeros((x.shape[0], self.K_), dtype=torch.float64)
+                traj_var = torch.sum(
+                    x[:, None, :] ** 2 * self.w_var_[:, dd, :].T[None, :, :],
+                    dim=2)
 
-            ranef_ids = self._ranef_ids_for_target(dd)
-            if len(ranef_ids) > 0:
-                us = self.u_Sig_[self.N_to_G_index_map_, dd, :, :, :][mask]
-                us = us[:, :, ranef_ids, :][:, :, :, ranef_ids]
-                z = x[:, ranef_ids]
-                ranef_var = torch.einsum('ni,nkij,nj->nk', z, us, z)
-            else:
-                ranef_var = torch.zeros((x.shape[0], self.K_), dtype=torch.float64)
+            us = self.u_Sig_[self.N_to_G_index_map_, dd, :, :, :][mask]
+            us = us[:, :, ranef_ids, :][:, :, :, ranef_ids]
+            z = x[:, self.ranef_indices_]
+            ranef_var = torch.einsum('ni,nkij,nj->nk', z, us, z)
 
             resid = y[:, None] - shared_mean[:, None] - traj_mean - ranef_mean
             esq = resid ** 2 + shared_var[:, None] + traj_var + ranef_var
-            eloglam = torch.digamma(self.lambda_a_[dd, :]) - torch.log(self.lambda_b_[dd, :])
+            eloglam = torch.digamma(self.lambda_a_[dd, :]) - \
+                torch.log(self.lambda_b_[dd, :])
             elam = self.lambda_a_[dd, :] / self.lambda_b_[dd, :]
-            row_ll = 0.5 * (eloglam[None, :] - np.log(2 * np.pi)) - 0.5 * elam[None, :] * esq
+            row_ll = 0.5 * (eloglam[None, :] - np.log(2 * np.pi)) - \
+                0.5 * elam[None, :] * esq
             scores.index_add_(0, g, row_ll)
 
-            if len(ranef_ids) > 0:
-                prior_cov = self._get_structured_ranef_cov(tt)
-                for kk in active:
-                    mean = self.u_mu_[:, dd, kk, ranef_ids]
-                    cov = self.u_Sig_[:, dd, kk, :, :][:, ranef_ids, :][:, :, ranef_ids]
-                    scores[:, kk] -= self._gaussian_kl_zero_mean_prior(mean, cov, prior_cov)
+            prior_cov = self._get_structured_ranef_cov(tt)
+            for kk in active:
+                mean = self.u_mu_[:, dd, kk, ranef_ids]
+                cov = self.u_Sig_[:, dd, kk, :, :][
+                    :, ranef_ids, :][:, :, ranef_ids]
+                scores[:, kk] -= self._gaussian_kl_zero_mean_prior(
+                    mean, cov, prior_cov)
         return scores
 
     def _responsibilities_from_group_scores(self, group_scores, group_index,
@@ -2143,43 +2043,49 @@ class MultDPRegression:
         elogpi = self._expected_log_stick_weights()[None, :]
         val = torch.sum(rg * (local_scores + elogpi - torch.log(safe_r)))
         active = np.where(self.sig_trajs_)[0]
+
         mu0_eff = self.w_mu0_[:, :, None].expand(-1, -1, self.K_).clone()
         var0_eff = self.w_var0_[:, :, None].expand(-1, -1, self.K_).clone()
         if hasattr(self, 'w_mu0_override_') and self.w_mu0_override_ is not None:
             mask = ~torch.isnan(self.w_mu0_override_)
             mu0_eff[mask] = self.w_mu0_override_[mask]
             var0_eff[mask] = self.w_var0_override_[mask]
+
         fixed_mask = getattr(self, 'fixed_ids_', None)
         for dd in range(self.D_):
-            ids = self._traj_ids_for_target(dd)
             for kk in active:
+                ids = self.traj_indices_
                 mu = self.w_mu_[ids, dd, kk]
                 var = self.w_var_[ids, dd, kk]
                 p_mu = mu0_eff[ids, dd, kk]
                 p_var = var0_eff[ids, dd, kk]
-                if fixed_mask is not None and len(ids) > 0:
+                if fixed_mask is not None:
                     keep = ~fixed_mask[ids, dd, kk]
                     mu, var, p_mu, p_var = mu[keep], var[keep], p_mu[keep], p_var[keep]
                 if mu.numel() > 0:
                     val -= self._normal_kl_diag(mu, var, p_mu, p_var)
-            sp = self._shared_positions_for_target(dd)
-            if len(sp) > 0:
+            if getattr(self, 'num_shared_preds_', 0) > 0:
                 val -= self._normal_kl_diag(
-                    self.w_mu_shared_[sp, dd], self.w_var_shared_[sp, dd],
-                    self.w_mu0_shared_[sp, dd], self.w_var0_shared_[sp, dd])
+                    self.w_mu_shared_[:, dd], self.w_var_shared_[:, dd],
+                    self.w_mu0_shared_[:, dd], self.w_var0_shared_[:, dd])
+
             a = self.lambda_a_[dd, active]
             b = self.lambda_b_[dd, active]
             a0 = self.lambda_a0_mod_[dd].expand_as(a)
             b0 = self.lambda_b0_mod_[dd].expand_as(b)
             val -= self._gamma_kl_rate(a, b, a0, b0)
+
+        # Beta KL for the truncated stick-breaking weights.
         a, b = self.v_a_.double(), self.v_b_.double()
         a0 = torch.ones_like(a)
         b0 = torch.full_like(b, float(self.alpha_))
         log_b0 = torch.lgamma(a0) + torch.lgamma(b0) - torch.lgamma(a0 + b0)
         log_b = torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
-        beta_kl = torch.sum(log_b0 - log_b + (a-a0)*torch.digamma(a) +
-                            (b-b0)*torch.digamma(b) +
-                            (a0+b0-a-b)*torch.digamma(a+b))
+        beta_kl = torch.sum(
+            log_b0 - log_b
+            + (a - a0) * torch.digamma(a)
+            + (b - b0) * torch.digamma(b)
+            + (a0 + b0 - a - b) * torch.digamma(a + b))
         val -= beta_kl
         return float(val.detach().cpu())
 
@@ -2231,8 +2137,7 @@ class MultDPRegression:
             old_lam = self.lambda_a_ / self.lambda_b_
             old_cov = {
                 tt: self._get_structured_ranef_cov(tt).clone()
-                for dd, tt in enumerate(self.target_names_)
-                if len(self._ranef_ids_for_target(dd)) > 0
+                for tt in self.target_names_
             }
 
             self.update_v()
@@ -2263,8 +2168,7 @@ class MultDPRegression:
                         local_before_cov)
                     cov_backup = {
                         tt: self._get_structured_ranef_cov(tt).clone()
-                        for dd, tt in enumerate(self.target_names_)
-                        if len(self._ranef_ids_for_target(dd)) > 0
+                        for tt in self.target_names_
                     }
                     self.update_ranef_covariance_structured()
                     self.update_u_structured()
@@ -2277,9 +2181,10 @@ class MultDPRegression:
                     # violates that coordinate-ascent property.
                     guard = 1e-10 * builtins.max(1.0, abs(cov_elbo_before))
                     if cov_elbo_after + guard < cov_elbo_before:
-                        for tt in cov_backup:
+                        for tt in self.target_names_:
                             self.ranef_cov_[tt] = cov_backup[tt]
-                            self.inv_ranef_cov_[tt] = torch.inverse(cov_backup[tt])
+                            self.inv_ranef_cov_[tt] = torch.inverse(
+                                cov_backup[tt])
                         self.update_u_structured()
                     else:
                         cov_accepted = True
@@ -2300,11 +2205,11 @@ class MultDPRegression:
                     self.w_mu_shared_ - old_shared))))
             lam = self.lambda_a_ / self.lambda_b_
             dl = float(torch.max(torch.abs(lam - old_lam)))
-            dcov = (builtins.max(
+            dcov = builtins.max(
                 float(torch.max(torch.abs(
                     self._get_structured_ranef_cov(tt) - old_cov[tt])))
-                for tt in old_cov) if old_cov else 0.0) \
-                if self.ranef_cov_mode_ == 'estimate' else 0.0
+                for tt in self.target_names_
+            ) if self.ranef_cov_mode_ == 'estimate' else 0.0
             de = float(elbo - prev_elbo)
             rel = abs(de) / builtins.max(1.0, abs(prev_elbo))
             map_same = float(torch.mean((
@@ -2467,8 +2372,7 @@ class MultDPRegression:
                 'final_elbo': float(final_elbo) if final_elbo is not None else None,
                 'final_covariance': {
                     tt: self._get_structured_ranef_cov(tt).detach().cpu().numpy().tolist()
-                    for dd, tt in enumerate(self.target_names_)
-                    if len(self._ranef_ids_for_target(dd)) > 0},
+                    for tt in self.target_names_},
                 'objective_converged': getattr(
                     self, 'objective_converged_', None),
                 'parameter_converged': bool(getattr(
@@ -2852,33 +2756,26 @@ class MultDPRegression:
 
         return torch.from_numpy(R).double()            
             
-    def _use_legacy_meanfield_updates(self):
-        """Return True for the historical mean-field/no-shared layout.
+    def _use_legacy_mean_field_updates(self):
+        """True only for the original all-trajectory-predictor mean-field API.
 
-        The original mean-field random-effect coordinate updates are retained
-        verbatim for strict backward compatibility.  The generalized Gaussian
-        helpers are needed only once shared/target-specific predictor roles are
-        active; structured random effects always use the structured path.
+        Preserve the historical update algebra for existing callers/tests;
+        keep the generalized shared-predictor and structured paths unchanged.
         """
-        if getattr(self, 'ranef_factorization_', 'mean_field') != 'mean_field':
-            return False
-        if int(getattr(self, 'num_shared_preds_', 0) or 0) != 0:
-            return False
-        traj_mask = getattr(self, 'target_traj_predictor_mask_', None)
-        shared_mask = getattr(self, 'target_shared_predictor_mask_', None)
-        if shared_mask is not None and np.any(np.asarray(shared_mask, dtype=bool)):
-            return False
-        if traj_mask is not None:
-            tm = np.asarray(traj_mask, dtype=bool)
-            if tm.shape != (self.M_, self.D_) or not np.all(tm):
-                return False
-        return True
+        return (
+            getattr(self, 'ranef_factorization_', 'mean_field') == 'mean_field'
+            and getattr(self, 'num_shared_preds_', 0) == 0
+            and np.array_equal(
+                getattr(self, 'traj_indices_', np.arange(self.M_)),
+                np.arange(self.M_))
+            and getattr(self, 'w_mu_fixed_', None) is None
+        )
 
     def update_z(self, X, Y):
         """Update trajectory responsibilities."""
         if getattr(self, 'ranef_factorization_', 'mean_field') == 'structured':
             return self._update_z_structured_training()
-        if self._use_legacy_meanfield_updates():
+        if self._use_legacy_mean_field_updates():
             return self.get_R_matrix_orig(df_helper=self.df_helper_)
         return self.get_R_matrix(df_helper=self.df_helper_)
 
@@ -2938,99 +2835,187 @@ class MultDPRegression:
                                             self.w_mu_[:, d, k]), 2))
   
 
-    def _target_is_frozen(self, d):
-        mask = getattr(self, 'frozen_target_mask_', None)
-        return bool(mask is not None and len(mask) > d and mask[d])
-
     def update_w_gaussian(self):
-        """Update Gaussian fixed effects using target-specific role masks."""
+        """Updates the variational distributions over predictor coefficients
+        corresponding to continuous (Gaussian) target variables.
+    
+        This version supports a partition of predictors into:
+          1) shared fixed effects across trajectories, and
+          2) trajectory-specific fixed effects.
+    
+        Random effects remain attached only to the trajectory-specific block.
+        """
+    
+        # Expand trajectory-specific prior mean/variance to shape (M, D, K)
         mu0_eff = self.w_mu0_[:, :, None].expand(-1, -1, self.K_).clone()
         var0_eff = self.w_var0_[:, :, None].expand(-1, -1, self.K_).clone()
+    
+        # Apply soft override where specified (trajectory-specific block only)
         if hasattr(self, 'w_mu0_override_') and self.w_mu0_override_ is not None:
             override_mask = ~torch.isnan(self.w_mu0_override_)
             mu0_eff[override_mask] = self.w_mu0_override_[override_mask]
             var0_eff[override_mask] = self.w_var0_override_[override_mask]
+    
         mu0_DIV_var0 = mu0_eff / var0_eff
-
-        for d in range(self.D_):
-            if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
+    
+        # Convenience flags
+        has_shared = hasattr(self, 'num_shared_preds_') \
+            and (self.num_shared_preds_ > 0)
+    
+        for d in range(0, self.D_):
+            if self.target_type_[d] != 'gaussian':
                 continue
+    
             non_nan_ids = ~torch.isnan(self.Y_[:, d])
-            n_non_nan = int(torch.sum(non_nan_ids))
+            n_non_nan = torch.sum(non_nan_ids)
+    
             if n_non_nan == 0:
                 continue
-            sig = self.sig_trajs_
-            n_sig = int(torch.sum(sig))
-            lam = self.lambda_a_[d, sig] / self.lambda_b_[d, sig]
-            ranef_terms = self._get_gaussian_ranef_mean(
-                self.X_, d, traj_ids=np.where(sig)[0], row_ids=non_nan_ids,
-                test_data=False)
-            shared_terms = self._get_gaussian_shared_mean(
-                self.X_[non_nan_ids, :], d)
-
-            ti = self._traj_ids_for_target(d)
-            for m in ti:
-                others = ti[ti != m]
+    
+            #---------------------------------------------------------------
+            # Precompute common terms for this target
+            #---------------------------------------------------------------
+            sig_traj_ids = self.sig_trajs_
+            num_sig_trajs = torch.sum(sig_traj_ids)
+    
+            # E[lambda_dk]
+            lambda_ratio = self.lambda_a_[d, sig_traj_ids] / \
+                self.lambda_b_[d, sig_traj_ids]
+    
+            # Random effect contribution: shape (N_non_nan, K_sig)
+            ranef_terms = torch.zeros(n_non_nan, num_sig_trajs,
+                                      dtype=torch.float64)
+            if self.ranef_indices_ is not None:
+                ranef_terms = torch.einsum(
+                    'nkm,nm->nk',
+                    self.u_mu_[self.N_to_G_index_map_, d, :, :][non_nan_ids, :, :],
+                    self.X_[non_nan_ids, :]
+                )[:, sig_traj_ids]
+    
+            # Shared contribution: shape (N_non_nan,)
+            shared_terms = torch.zeros(n_non_nan, dtype=torch.float64)
+            if has_shared:
+                X_shared = self.X_[non_nan_ids, :][:, self.shared_indices_]
+                shared_terms = torch.matmul(X_shared, self.w_mu_shared_[:, d])
+    
+            #---------------------------------------------------------------
+            # Update trajectory-specific coefficients
+            #---------------------------------------------------------------
+            for m in self.traj_indices_:
+                ids = torch.zeros(self.M_, dtype=bool)
+                ids[self.traj_indices_] = True
+                ids[m] = False
+    
                 x_m = self.X_[non_nan_ids, m]
+    
+                # Posterior variance for this coefficient across active trajs
                 weighted_x2 = torch.sum(
-                    self.R_[non_nan_ids, :][:, sig] * x_m[:, None] ** 2, dim=0)
-                self.w_var_[m, d, sig] = (
-                    lam * weighted_x2 + 1.0 / var0_eff[m, d, sig]) ** -1
-                if len(others) > 0:
-                    other_terms = torch.matmul(
-                        self.X_[non_nan_ids, :][:, others],
-                        self.w_mu_[others, d, :][:, sig])
+                    self.R_[non_nan_ids, :][:, sig_traj_ids] *
+                    (x_m[:, None] ** 2),
+                    dim=0)
+    
+                self.w_var_[m, d, sig_traj_ids] = (
+                    lambda_ratio * weighted_x2 +
+                    1.0 / var0_eff[m, d, sig_traj_ids]) ** -1
+    
+                # Contribution from other trajectory-specific coefficients
+                if torch.sum(ids) > 0:
+                    traj_other_terms = torch.matmul(
+                        self.X_[non_nan_ids, :][:, ids],
+                        self.w_mu_[ids, d, :][:, sig_traj_ids])
                 else:
-                    other_terms = torch.zeros((n_non_nan, n_sig), dtype=torch.float64)
+                    traj_other_terms = torch.zeros(
+                        n_non_nan, num_sig_trajs, dtype=torch.float64)
+    
                 sum_term = torch.sum(
-                    self.R_[non_nan_ids, :][:, sig] * x_m[:, None] *
-                    (shared_terms[:, None] + other_terms + ranef_terms -
-                     self.Y_[non_nan_ids, d][:, None]), dim=0)
-                self.w_mu_[m, d, sig] = self.w_var_[m, d, sig] * (
-                    -lam * sum_term + mu0_DIV_var0[m, d, sig])
-
-            # Non-active trajectory coefficients must not leak into means or KL.
-            inactive_t = np.setdiff1d(np.arange(self.M_), ti)
-            if len(inactive_t) > 0:
-                self.w_mu_[inactive_t, d, :] = 0.0
-                self.w_var_[inactive_t, d, :] = self.w_var0_[inactive_t, d][:, None]
-
-            si = self._shared_predictor_ids_for_target(d)
-            sp = self._shared_positions_for_target(d)
-            if len(si) > 0:
-                if len(ti) > 0:
+                    self.R_[non_nan_ids, :][:, sig_traj_ids] *
+                    x_m[:, None] *
+                    (
+                        shared_terms[:, None] +
+                        traj_other_terms +
+                        ranef_terms -
+                        self.Y_[non_nan_ids, d][:, None]
+                    ),
+                    dim=0
+                )
+    
+                self.w_mu_[m, d, sig_traj_ids] = \
+                    self.w_var_[m, d, sig_traj_ids] * (
+                        -lambda_ratio * sum_term +
+                        mu0_DIV_var0[m, d, sig_traj_ids]
+                    )
+    
+            #------------------------------------------------------------------
+            # Shared coefficients must be inactive in trajectory-specific block
+            # for Gaussian targets
+            # -----------------------------------------------------------------
+            if has_shared:
+                self.w_mu_[self.shared_indices_, d, :] = 0.0
+                self.w_var_[self.shared_indices_, d, :] = \
+                    self.w_var0_[self.shared_indices_, d][:, None]
+    
+            # ---------------------------------------------------------------
+            # Update shared coefficients
+            # ---------------------------------------------------------------
+            if has_shared:
+                # Recompute trajectory-specific total contribution after
+                # trajectory-specific updates: shape (N_non_nan, K_sig)
+                if len(self.traj_indices_) > 0:
                     traj_terms = torch.matmul(
-                        self.X_[non_nan_ids, :][:, ti],
-                        self.w_mu_[ti, d, :][:, sig])
+                        self.X_[non_nan_ids, :][:, self.traj_indices_],
+                        self.w_mu_[self.traj_indices_, d, :][:, sig_traj_ids])
                 else:
-                    traj_terms = torch.zeros((n_non_nan, n_sig), dtype=torch.float64)
-                for loc, (m_shared, jj) in enumerate(zip(si, sp)):
-                    other_pos = np.delete(sp, loc)
-                    other_ids = np.delete(si, loc)
+                    traj_terms = torch.zeros(
+                        n_non_nan, num_sig_trajs, dtype=torch.float64)
+    
+                for jj in range(self.num_shared_preds_):
+                    m_shared = self.shared_indices_[jj]
+    
                     x_j = self.X_[non_nan_ids, m_shared]
-                    if len(other_ids) > 0:
-                        shared_other = torch.matmul(
-                            self.X_[non_nan_ids, :][:, other_ids],
-                            self.w_mu_shared_[other_pos, d])
+    
+                    shared_ids = torch.ones(self.num_shared_preds_,
+                                            dtype=bool)
+                    shared_ids[jj] = False
+    
+                    # Other shared predictors
+                    if torch.sum(shared_ids) > 0:
+                        shared_other_terms = torch.matmul(
+                            self.X_[non_nan_ids, :]\
+                            [:, self.shared_indices_[shared_ids]],
+                            self.w_mu_shared_[shared_ids, d])
                     else:
-                        shared_other = torch.zeros(n_non_nan, dtype=torch.float64)
+                        shared_other_terms = torch.zeros(
+                            n_non_nan, dtype=torch.float64)
+    
+                    # Posterior variance for shared coefficient
                     weighted_x2 = torch.sum(
-                        self.R_[non_nan_ids, :][:, sig] * x_j[:, None] ** 2, dim=0)
-                    post_prec = torch.sum(lam * weighted_x2) + 1.0 / self.w_var0_shared_[jj, d]
+                        self.R_[non_nan_ids, :][:, sig_traj_ids] *
+                        (x_j[:, None] ** 2),
+                        dim=0)
+    
+                    post_prec = torch.sum(lambda_ratio * weighted_x2) + \
+                        1.0 / self.w_var0_shared_[jj, d]
+    
                     self.w_var_shared_[jj, d] = post_prec ** -1
+    
                     sum_term = torch.sum(
-                        self.R_[non_nan_ids, :][:, sig] * lam[None, :] *
-                        x_j[:, None] * (shared_other[:, None] + traj_terms +
-                                       ranef_terms - self.Y_[non_nan_ids, d][:, None]))
-                    self.w_mu_shared_[jj, d] = self.w_var_shared_[jj, d] * (
-                        -sum_term + self.w_mu0_shared_[jj, d] /
-                        self.w_var0_shared_[jj, d])
-            # Inactive shared slots are harmless but keep them exactly at prior.
-            inactive_sp = np.setdiff1d(np.arange(self.num_shared_preds_), sp)
-            if len(inactive_sp) > 0:
-                self.w_mu_shared_[inactive_sp, d] = self.w_mu0_shared_[inactive_sp, d]
-                self.w_var_shared_[inactive_sp, d] = self.w_var0_shared_[inactive_sp, d]
-
+                        self.R_[non_nan_ids, :][:, sig_traj_ids] *
+                        lambda_ratio[None, :] *
+                        x_j[:, None] * (
+                            shared_other_terms[:, None] +
+                            traj_terms +
+                            ranef_terms -
+                            self.Y_[non_nan_ids, d][:, None]))
+    
+                    self.w_mu_shared_[jj, d] = \
+                        self.w_var_shared_[jj, d] * (
+                            -sum_term +
+                            self.w_mu0_shared_[jj, d] /
+                            self.w_var0_shared_[jj, d])
+    
+            # ---------------------------------------------------------------
+            # Apply hard fixes after updates (trajectory-specific block only)
+            # ---------------------------------------------------------------
             if self.w_mu_fixed_ is not None:
                 self.w_mu_[self.fixed_ids_] = self.w_mu_fixed_[self.fixed_ids_]
                 self.w_var_[self.fixed_ids_] = self.w_var_fixed_[self.fixed_ids_]
@@ -3099,52 +3084,111 @@ class MultDPRegression:
                         
 
     def update_lambda(self):
-        """Update Gaussian residual precisions using target-specific masks."""
-        if self._use_legacy_meanfield_updates():
+        """Updates the variational distribution over latent variable lambda.
+        Supports shared continuous fixed effects across trajectories.
+        """
+        if self._use_legacy_mean_field_updates():
             return self.update_lambda_orig()
+        has_shared = hasattr(self, 'num_shared_preds_') and (self.num_shared_preds_ > 0)
+    
         for d in range(self.D_):
-            if self.target_type_[d] != 'gaussian' or self._target_is_frozen(d):
-                continue
-            non_nan = ~torch.isnan(self.Y_[:, d])
-            self.lambda_a_[d, self.sig_trajs_] = self.lambda_a0_mod_[d, None] +                 0.5 * torch.sum(self.R_[:, self.sig_trajs_][non_nan, :], 0)[None, :]
-            x = self.X_[non_nan, :]
-            sig_ids = np.where(self.sig_trajs_)[0]
-            shared_mean = self._get_gaussian_shared_mean(x, d)
-            traj_mean = self._get_gaussian_traj_mean(x, d, traj_ids=sig_ids)
-            ranef_mean = self._get_gaussian_ranef_mean(
-                self.X_, d, traj_ids=sig_ids, row_ids=non_nan, test_data=False)
+            if self.target_type_[d] == 'gaussian':
+                non_nan_ids = ~torch.isnan(self.Y_[:, d])
+    
+                self.lambda_a_[d, self.sig_trajs_] = \
+                    self.lambda_a0_mod_[d, None] + \
+                    0.5 * torch.sum(
+                        self.R_[:, self.sig_trajs_][non_nan_ids, :], 0
+                    )[None, :]
 
-            si = self._shared_predictor_ids_for_target(d)
-            sp = self._shared_positions_for_target(d)
-            shared_var = torch.zeros(int(torch.sum(non_nan)), dtype=torch.float64)
-            if len(si) > 0:
-                shared_var = torch.sum(x[:, si] ** 2 *
-                                       self.w_var_shared_[sp, d].unsqueeze(0), dim=1)
-            ti = self._traj_ids_for_target(d)
-            if len(ti) > 0:
-                traj_var = torch.sum(
-                    x[:, None, ti] ** 2 *
-                    self.w_var_[ti, d, :][:, self.sig_trajs_].T[None, :, :], dim=2)
-            else:
-                traj_var = torch.zeros((int(torch.sum(non_nan)), len(sig_ids)), dtype=torch.float64)
+                X_non_nan = self.X_[non_nan_ids, :]
+                sig_traj_ids = np.where(self.sig_trajs_)[0]
 
-            ranef_ids = self._ranef_ids_for_target(d)
-            if len(ranef_ids) > 0:
-                us = self.u_Sig_[self.N_to_G_index_map_, d, :, :, :][non_nan]
-                us = us[:, :, ranef_ids, :][:, :, :, ranef_ids]
-                z = x[:, ranef_ids]
-                ranef_var = torch.einsum('ni,nkij,nj->nk', z, us[:, self.sig_trajs_], z)
-            else:
-                ranef_var = torch.zeros((int(torch.sum(non_nan)), len(sig_ids)), dtype=torch.float64)
+                # ---------------------------------------------------------------
+                # Mean contributions via helper methods
+                # ---------------------------------------------------------------
+                shared_mean = self._get_gaussian_shared_mean(X_non_nan, d)
+                traj_mean = self._get_gaussian_traj_mean(
+                    X_non_nan,
+                    d,
+                    traj_ids=sig_traj_ids)
+                ranef_mean = self._get_gaussian_ranef_mean(
+                    self.X_,
+                    d,
+                    traj_ids=sig_traj_ids,
+                    row_ids=non_nan_ids,
+                    test_data=False)
+    
+                # ---------------------------------------------------------------
+                # Variance terms
+                # ---------------------------------------------------------------
+                shared_var_term = torch.zeros(torch.sum(non_nan_ids),
+                                              dtype=torch.float64)
+                if has_shared:
+                    X_shared = X_non_nan[:, self.shared_indices_]
+                    shared_var_term = torch.sum(
+                        (X_shared ** 2) *
+                        self.w_var_shared_[:, d].unsqueeze(0),
+                        dim=1)
 
-            y = self.Y_[non_nan, d][:, None]
-            sm = shared_mean[:, None]
-            sq = (y ** 2 - 2*y*(sm + traj_mean + ranef_mean) +
-                  shared_var[:, None] + traj_var + ranef_var +
-                  sm**2 + traj_mean**2 + ranef_mean**2 +
-                  2*sm*traj_mean + 2*sm*ranef_mean + 2*traj_mean*ranef_mean)
-            self.lambda_b_[d, self.sig_trajs_] = self.lambda_b0_mod_[d, None] +                 0.5 * torch.sum(self.R_[non_nan, :][:, self.sig_trajs_] * sq, dim=0)
+                if has_shared:
+                    X_traj = X_non_nan[:, self.traj_indices_]
+    
+                    w_var_traj = self.w_var_[:, d, self.sig_trajs_]
+                    w_var_traj = w_var_traj[self.traj_indices_, :]
+    
+                    traj_var_term = torch.sum(
+                        (X_traj[:, None, :] ** 2) *
+                        (w_var_traj.T)[None, :, :],
+                        dim=2)
+                else:
+                    traj_var_term = torch.sum(
+                        (X_non_nan[:, None, :] ** 2) *
+                        (self.w_var_[:, d, self.sig_trajs_].T)[None, :, :],
+                        dim=2)
+    
+                ranef_var_term = torch.zeros(
+                    torch.sum(non_nan_ids), torch.sum(self.sig_trajs_),
+                    dtype=torch.float64)
 
+                if self.ranef_indices_ is not None:
+                    u_Sig_times_X = torch.einsum(
+                        'nkij,ni->nkj',
+                        self.u_Sig_[self.N_to_G_index_map_, d, :, :, :]
+                            [non_nan_ids, :, :, :],
+                        X_non_nan)
+                    ranef_var_term = torch.einsum(
+                        'nkj,nj->nk',
+                        u_Sig_times_X[:, self.sig_trajs_, :],
+                        X_non_nan)
+                    
+                # ---------------------------------------------------------------
+                # Cross terms among mean components
+                # ---------------------------------------------------------------
+                y_term = self.Y_[non_nan_ids, d][:, None]
+                shared_mean_2d = shared_mean[:, None]
+    
+                sq_resid_expec = (
+                    y_term ** 2
+                    - 2 * y_term * (shared_mean_2d + traj_mean + ranef_mean)
+                    + shared_var_term[:, None]
+                    + traj_var_term
+                    + ranef_var_term
+                    + shared_mean_2d ** 2
+                    + traj_mean ** 2
+                    + ranef_mean ** 2
+                    + 2 * shared_mean_2d * traj_mean
+                    + 2 * shared_mean_2d * ranef_mean
+                    + 2 * traj_mean * ranef_mean
+                )
+    
+                self.lambda_b_[d, self.sig_trajs_] = \
+                    self.lambda_b0_mod_[d, None] + \
+                    0.5 * torch.sum(
+                        self.R_[non_nan_ids, :][:, self.sig_trajs_] * sq_resid_expec,
+                        dim=0
+                    )
+                    
     def update_lambda_orig(self):
         """Updates the variational distribution over latent variable lambda.
         """
@@ -3203,7 +3247,7 @@ class MultDPRegression:
         """Updates the variational distribution over the random effects.
         Supports shared continuous fixed effects across trajectories.
         """
-        if self._use_legacy_meanfield_updates():
+        if self._use_legacy_mean_field_updates():
             return self.update_u_orig()
         col_names = [f'col_{i}' for i in range(self.M_)]
     
@@ -4425,20 +4469,23 @@ class MultDPRegression:
         if self.w_mu_ is None:
             self.w_mu_ = w_mu_tmp
         else:
-            zero_prob = np.asarray(traj_probs) == 0
-            frozen = getattr(self, 'frozen_target_mask_', None)
-            if frozen is None:
-                self.w_mu_[:, :, zero_prob] = \
-                    w_mu_tmp[:, :, zero_prob].double()
-            else:
-                frozen = np.asarray(frozen, dtype=bool)
-                # Preserve imported coefficient means for explicitly frozen
-                # targets even in dormant/zero-probability reserve components.
-                # Unfrozen targets retain the historical random initialization.
-                for d in range(self.D_):
-                    if not frozen[d]:
-                        self.w_mu_[:, d, zero_prob] = \
-                            w_mu_tmp[:, d, zero_prob].double()
+            # A zero-weight reserve component may be reinitialized only in
+            # coefficients that are NOT explicitly frozen. In particular,
+            # imported v311 lung-function coefficients must survive for all K
+            # slots, even when the initial stick mass is zero.
+            zero_prob = np.asarray(traj_probs == 0)
+            if np.any(zero_prob):
+                replacement = w_mu_tmp[:, :, zero_prob].double()
+                if self.w_mu_fixed_ is None:
+                    self.w_mu_[:, :, zero_prob] = replacement
+                else:
+                    selected = self.w_mu_[:, :, zero_prob].clone()
+                    frozen = self.fixed_ids_[:, :, zero_prob]
+                    selected[~frozen] = replacement[~frozen]
+                    self.w_mu_[:, :, zero_prob] = selected
+            if self.w_mu_fixed_ is not None:
+                self.w_mu_[self.fixed_ids_] = self.w_mu_fixed_[self.fixed_ids_]
+                self.w_var_[self.fixed_ids_] = self.w_var_fixed_[self.fixed_ids_]
             
         if self.lambda_a_ is None and self.lambda_b_ is None:
             if self.gb_ is not None:
