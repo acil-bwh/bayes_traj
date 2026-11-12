@@ -883,7 +883,8 @@ class MultDPRegression:
             structured_tol_elbo_rel=None, structured_tol_r=1e-5,
             structured_tol_w=1e-5, structured_tol_lambda=1e-5,
             structured_tol_ranef_cov=1e-5, structured_min_iters=5,
-            structured_r_damping=1.0, ranef_cov_warmup_iters=10):
+            structured_r_damping=1.0, ranef_cov_warmup_iters=10,
+            binary_target_names=None):
         """Performs variational inference (coordinate ascent or SVI) given data
         and provided parameters.
 
@@ -1006,13 +1007,18 @@ class MultDPRegression:
         shared_predictor_names : list of strings
             Predictor names to treat as common across trajectories.
 
+        binary_target_names : list of strings, optional
+            Explicitly designate targets as Bernoulli (0/1/NaN). Useful when
+            a target is entirely unobserved in a particular training subset.
+            Other targets retain the historical 0/1 auto-detection.
+
         ranef_factorization : {'mean_field', 'structured'}, optional
             Random-effect variational factorization. The default
             'mean_field' preserves historical bayes_traj behavior.
             'structured' uses q(z_i) q(b_i | z_i), so the class-conditional
             random-effect posterior is not attenuated by the current class
-            responsibility. Structured mode currently supports Gaussian
-            targets only.
+            responsibility. Binary targets without random effects are also
+            supported through a variational logistic likelihood.
 
         ranef_cov_mode : {'fixed', 'estimate', 'staged'}, optional
             In structured mode, either keep the supplied random-effect
@@ -1138,6 +1144,32 @@ class MultDPRegression:
         self.D_ = self.Y_.shape[1]
         self._configure_target_random_effects(target_ranef_predictors)
 
+        self.num_binary_targets_ = 0
+        explicitly_binary = set(binary_target_names or [])
+        unknown_binary = explicitly_binary - set(self.target_names_)
+        if unknown_binary:
+            raise ValueError(f'Unknown binary targets: {sorted(unknown_binary)}')
+        for d, tt in enumerate(self.target_names_):
+            observed = self.Y_[~torch.isnan(self.Y_[:, d]), d]
+            is_binary = bool(observed.numel() and
+                             torch.all((observed == 0) | (observed == 1)))
+            if tt in explicitly_binary:
+                if observed.numel() and not is_binary:
+                    raise ValueError(f'Explicit binary target {tt} contains values outside 0/1')
+                is_binary = True
+            if is_binary:
+                self.target_type_[d] = 'binary'
+                self.num_binary_targets_ += 1
+            else:
+                self.target_type_[d] = 'gaussian'
+
+        if ranef_factorization == 'structured':
+            for dd, tt in enumerate(self.target_names_):
+                if self.target_type_[dd] == 'binary' and len(self._ranef_ids_for_target(dd)):
+                    raise NotImplementedError(
+                        f'Structured binary target {tt} cannot have random effects; '
+                        'use --target_ranefs TARGET: to disable them')
+
         # Optional constrained-refinement mode: freeze global parameters for
         # selected targets while still updating local random effects, mixture
         # weights, and trajectory responsibilities.  This is intentionally
@@ -1254,7 +1286,8 @@ class MultDPRegression:
         # This is the random effects tensor. It will be used no matter what --
         # if random effects have been specified, it will be updated during
         # inference. If not, it will remain zero.
-        self.u_mu_ = torch.zeros((self.G_, self.D_, self.K_, self.M_))
+        self.u_mu_ = torch.zeros((self.G_, self.D_, self.K_, self.M_),
+                                 dtype=torch.float64)
         self.u_Sig_ = \
             1e-20*torch.ones((self.G_, self.D_, self.K_, self.M_, self.M_), \
                              dtype=torch.float64)
@@ -1269,21 +1302,21 @@ class MultDPRegression:
         self.w_covmat_ = torch.full([self.M_, self.M_, self.D_, self.K_],
                                     torch.tensor(float('nan'))).double()
 
-        self.num_binary_targets_ = 0
-        for d in range(self.D_):
-            if set(self.Y_[~torch.isnan(self.Y_[:, d]), d].tolist()) <= {1.0, 0.0}:
-                self.target_type_[d] = 'binary'
-                self.num_binary_targets_ += 1
-            else:
-                self.target_type_[d] = 'gaussian'
 
         if self.ranef_factorization_ == 'structured':
-            if self.ranef_indices_ is None or np.sum(self.ranef_indices_) == 0:
-                raise ValueError(
-                    "ranef_factorization='structured' requires random effects")
-            if self.num_binary_targets_ > 0:
-                raise NotImplementedError(
-                    "Structured random effects currently support Gaussian targets only")
+            # A binary target may contribute to responsibilities without a
+            # subject-specific random effect. Gaussian q(b_i | z_i) remains
+            # class-conditional for targets where random effects are enabled.
+            for dd, tt in enumerate(self.target_names_):
+                if self.target_type_[dd] == 'binary':
+                    if len(self._ranef_ids_for_target(dd)):
+                        raise NotImplementedError(
+                            f'Structured binary target {tt} cannot have random effects; '
+                            'use --target_ranefs TARGET: to disable them')
+                    if getattr(self, 'fixed_ids_', None) is not None and \
+                            torch.any(self.fixed_ids_[:, dd, :]):
+                        raise NotImplementedError(
+                            f'Binary --fix coefficients are not supported for {tt}')
             self._initialize_structured_random_effect_state()
             if self.ranef_cov_strategy_ == 'staged':
                 self.ranef_cov_initial_ = {
@@ -1337,6 +1370,16 @@ class MultDPRegression:
                         break
 
         if self.ranef_factorization_ == 'structured':
+            # A legacy random initializer can supply unnormalized truncated
+            # group weights. q(z) must be a probability distribution BEFORE
+            # the initial ELBO is evaluated, not just after the first update.
+            rg = self._get_group_responsibilities()
+            rg_total = torch.sum(rg, dim=1, keepdim=True)
+            if torch.any(~torch.isfinite(rg_total)) or torch.any(rg_total <= 0):
+                raise ValueError('Invalid starting group responsibilities')
+            rg = rg / rg_total
+            g_idx = torch.as_tensor(self.N_to_G_index_map_, dtype=torch.long)
+            self.R_ = rg[g_idx, :]
             # In structured DP mode K is a truncation ceiling, not an enforced
             # number of occupied trajectories. ``num_init_trajs`` influences
             # initialization only. Keep every truncated component available
@@ -1695,8 +1738,8 @@ class MultDPRegression:
         """Compute class-conditional local states for new data with target masks."""
         if getattr(self, 'ranef_factorization_', 'mean_field') != 'structured':
             raise RuntimeError('New-data local random-effect inference requires structured mode')
-        if self.num_binary_targets_ > 0:
-            raise NotImplementedError('Structured new-data inference currently supports Gaussian targets only')
+        # Binary targets contribute their expected Bernoulli log-likelihood
+        # bound; the Gaussian local q(b|z) is unchanged for other targets.
         missing_predictors = [c for c in self.predictor_names_ if c not in df.columns]
         if missing_predictors:
             raise ValueError('New data are missing required predictor columns: ' + ', '.join(missing_predictors))
@@ -1726,6 +1769,12 @@ class MultDPRegression:
         for dd, tt in enumerate(self.target_names_):
             mask = ~torch.isnan(y[:, dd])
             xm, ym, gm = x[mask], y[mask, dd], group_index[mask]
+            if self.target_type_[dd] == 'binary':
+                if ym.numel() and not torch.all((ym == 0) | (ym == 1)):
+                    raise ValueError(f'Binary target {tt} has non-binary new-data values')
+                ll = self._structured_binary_bound(xm, ym, dd)
+                scores.index_add_(0, gm, ll)
+                continue
             shared_mean = self._get_gaussian_shared_mean(xm, dd)
             traj_mean = self._get_gaussian_traj_mean(xm, dd)
 
@@ -1910,7 +1959,8 @@ class MultDPRegression:
                 marginal_sig + marginal_sig.transpose(-1, -2))
             result['u_mu_marginal'] = marginal_mu
             result['u_Sig_marginal'] = marginal_sig
-            result['ranef_indices'] = np.where(self.ranef_indices_)[0].astype(int)
+            result['ranef_indices'] = (np.where(self.ranef_indices_)[0].astype(int)
+                if self.ranef_indices_ is not None else np.array([], dtype=int))
             result['target_ranef_predictors'] = {
                 tt: [self.predictor_names_[ii] for ii in self._ranef_ids_for_target(dd)]
                 for dd, tt in enumerate(self.target_names_)}
@@ -2017,18 +2067,140 @@ class MultDPRegression:
             self.ranef_cov_[tt] = cov_new
             self.inv_ranef_cov_[tt] = torch.inverse(cov_new)
 
+    @staticmethod
+    def _binary_jj_lambda(xi):
+        """Jaakkola-Jordan curvature tanh(xi/2)/(4*xi), limit 1/8."""
+        xi = torch.clamp(xi, min=0.0)
+        safe = torch.clamp(xi, min=1e-12)
+        exact = torch.tanh(0.5 * xi) / (4.0 * safe)
+        # Even Taylor polynomial avoids loss of precision near zero.
+        return torch.where(xi < 1e-4, 0.125 - xi**2 / 96.0, exact)
+
+    @staticmethod
+    def _normal_kl_full(mu, cov, mu0, prior_var):
+        """KL of full-covariance q(w) against diagonal Normal prior."""
+        if mu.numel() == 0:
+            return mu.new_tensor(0.0)
+        sign, logdet = torch.linalg.slogdet(cov)
+        if sign <= 0 or torch.any(prior_var <= 0):
+            raise RuntimeError('Binary posterior/prior covariance not positive definite')
+        return 0.5 * (torch.sum(torch.diagonal(cov) / prior_var) +
+                      torch.sum((mu - mu0)**2 / prior_var) - mu.numel() +
+                      torch.sum(torch.log(prior_var)) - logdet)
+
+    def _structured_binary_moments(self, x, d):
+        """E[eta] and E[eta²] under independent Gaussian q(w_k), q(w_shared)."""
+        ti = self._traj_ids_for_target(d)
+        if len(ti):
+            ids = torch.as_tensor(ti, dtype=torch.long)
+            xt = x[:, ti]
+            mean = xt @ self.w_mu_[ti, d, :]
+            cov = torch.stack([
+                self.w_covmat_[:, :, d, kk].index_select(
+                    0, ids).index_select(1, ids)
+                for kk in range(self.K_)], dim=-1)
+            var = torch.einsum('np,pqk,nq->nk', xt, cov, xt)
+        else:
+            mean = torch.zeros((x.shape[0], self.K_), dtype=torch.float64)
+            var = torch.zeros_like(mean)
+        si = self._shared_predictor_ids_for_target(d)
+        if len(si):
+            sp = self._shared_positions_for_target(d)
+            xs = x[:, si]
+            mean = mean + (xs @ self.w_mu_shared_[sp, d])[:, None]
+            var = var + (xs**2 @ self.w_var_shared_[sp, d])[:, None]
+        second = mean**2 + torch.clamp(var, min=0.0)
+        return mean, second
+
+    def _structured_binary_bound(self, x, y, d):
+        """Per-row/per-class expected Bernoulli log-likelihood lower bound."""
+        if y.numel() and not torch.all((y == 0) | (y == 1)):
+            raise ValueError(f'Binary target {self.target_names_[d]} must contain only 0/1/NaN')
+        mean, second = self._structured_binary_moments(x, d)
+        xi = torch.sqrt(torch.clamp(second, min=1e-12))
+        curvature = self._binary_jj_lambda(xi)
+        const = -torch.nn.functional.softplus(-xi) - xi / 2.0 + curvature * xi**2
+        return (y[:, None] - 0.5) * mean - curvature * second + const
+
+    def update_w_binary_structured(self):
+        """Full-covariance variational logistic updates (no random effects).
+
+        Alternates q(w_k) and q(w_shared) updates using a fixed quadratic
+        Jaakkola-Jordan bound, then refreshes the local bound on demand.
+        Missing targets contribute zero likelihood; no Gaussian precision
+        posterior is used for binary targets.
+        """
+        for d, tt in enumerate(self.target_names_):
+            if self.target_type_[d] != 'binary' or self._target_is_frozen(d):
+                continue
+            observed = ~torch.isnan(self.Y_[:, d])
+            if not torch.any(observed):
+                continue
+            x, y = self.X_[observed, :], self.Y_[observed, d]
+            r = self.R_[observed, :]
+            mean, second = self._structured_binary_moments(x, d)
+            lam = self._binary_jj_lambda(torch.sqrt(torch.clamp(second, min=1e-12)))
+            ti = self._traj_ids_for_target(d)
+            si = self._shared_predictor_ids_for_target(d)
+            sp = self._shared_positions_for_target(d)
+            xs = x[:, si]
+            shared_mean = xs @ self.w_mu_shared_[sp, d] if len(si) else \
+                torch.zeros(x.shape[0], dtype=torch.float64)
+            if len(ti):
+                xt = x[:, ti]
+                all_prior_mu = self.w_mu0_[:, d, None].expand(-1, self.K_).clone()
+                all_prior_var = self.w_var0_[:, d, None].expand(-1, self.K_).clone()
+                if getattr(self, 'w_mu0_override_', None) is not None:
+                    override = ~torch.isnan(self.w_mu0_override_[:, d, :])
+                    all_prior_mu[override] = self.w_mu0_override_[:, d, :][override]
+                    all_prior_var[override] = self.w_var0_override_[:, d, :][override]
+                for kk in range(self.K_):
+                    mu0 = all_prior_mu[ti, kk]
+                    var0 = all_prior_var[ti, kk]
+                    weight = 2.0 * r[:, kk] * lam[:, kk]
+                    precision = torch.diag(1.0 / var0) + \
+                        xt.T @ (weight[:, None] * xt)
+                    covariance = torch.linalg.inv(precision)
+                    rhs = mu0 / var0 + xt.T @ (
+                        r[:, kk] * (y - 0.5 - 2.0 * lam[:, kk] * shared_mean))
+                    mu = covariance @ rhs
+                    self.w_covmat_[:, :, d, kk] = 0.0
+                    for jj, m in enumerate(ti):
+                        self.w_mu_[m, d, kk] = mu[jj]
+                        self.w_var_[m, d, kk] = covariance[jj, jj]
+                        for hh, n in enumerate(ti):
+                            self.w_covmat_[m, n, d, kk] = covariance[jj, hh]
+            if len(si):
+                # Coordinate updates for shared coefficients, conditional on
+                # trajectory coefficient moments and the fixed JJ curvature.
+                traj_mean = (x[:, ti] @ self.w_mu_[ti, d, :]) if len(ti) \
+                    else torch.zeros_like(lam)
+                for jj, (m, pos) in enumerate(zip(si, sp)):
+                    rest = (xs @ self.w_mu_shared_[sp, d] -
+                            xs[:, jj] * self.w_mu_shared_[pos, d])
+                    weight = 2.0 * r * lam
+                    prec = 1.0 / self.w_var0_shared_[pos, d] + \
+                        torch.sum(weight * xs[:, jj, None]**2)
+                    rhs = self.w_mu0_shared_[pos, d] / self.w_var0_shared_[pos, d] + \
+                        torch.sum(r * xs[:, jj, None] * (
+                            (y - 0.5)[:, None] - 2.0 * lam *
+                            (traj_mean + rest[:, None])))
+                    self.w_var_shared_[pos, d] = 1.0 / prec
+                    self.w_mu_shared_[pos, d] = rhs / prec
+
     def _structured_training_local_scores(self):
-        """Return G x K local Gaussian evidence using target-specific masks."""
+        """Return G x K local mixed-likelihood evidence."""
         scores = torch.zeros((self.G_, self.K_), dtype=torch.float64)
         group_index_all = torch.as_tensor(self.N_to_G_index_map_, dtype=torch.long)
         active = np.where(self.sig_trajs_)[0]
         for dd, tt in enumerate(self.target_names_):
-            if self.target_type_[dd] != 'gaussian':
-                raise NotImplementedError('Structured local scores currently support Gaussian targets only')
             mask = ~torch.isnan(self.Y_[:, dd])
             x = self.X_[mask, :]
             y = self.Y_[mask, dd]
             g = group_index_all[mask]
+            if self.target_type_[dd] == 'binary':
+                scores.index_add_(0, g, self._structured_binary_bound(x, y, dd))
+                continue
             shared_mean = self._get_gaussian_shared_mean(x, dd)
             traj_mean = self._get_gaussian_traj_mean(x, dd)
             ranef_mean = self._get_gaussian_ranef_mean(
@@ -2142,7 +2314,13 @@ class MultDPRegression:
             + a * (b0 / b - 1.0))
 
     def compute_structured_elbo(self, local_scores=None):
-        """Compute the structured Gaussian ELBO used for convergence QC."""
+        """Compute the structured Gaussian/Bernoulli variational lower bound.
+
+        For binary targets this uses the Jaakkola-Jordan quadratic logistic
+        bound with xi optimized to sqrt(E_q[eta**2]). The binary coefficient
+        factor is multivariate normal; unlike Gaussian targets, its KL uses
+        the full covariance rather than diagonal variances.
+        """
         if local_scores is None:
             local_scores = self._structured_training_local_scores()
         rg = self._get_group_responsibilities()
@@ -2164,6 +2342,13 @@ class MultDPRegression:
                 var = self.w_var_[ids, dd, kk]
                 p_mu = mu0_eff[ids, dd, kk]
                 p_var = var0_eff[ids, dd, kk]
+                if self.target_type_[dd] == 'binary':
+                    if len(ids) > 0:
+                        indices = torch.as_tensor(ids, dtype=torch.long)
+                        cov = self.w_covmat_[:, :, dd, kk].index_select(
+                            0, indices).index_select(1, indices)
+                        val -= self._normal_kl_full(mu, cov, p_mu, p_var)
+                    continue
                 if fixed_mask is not None and len(ids) > 0:
                     keep = ~fixed_mask[ids, dd, kk]
                     mu, var, p_mu, p_var = mu[keep], var[keep], p_mu[keep], p_var[keep]
@@ -2174,11 +2359,12 @@ class MultDPRegression:
                 val -= self._normal_kl_diag(
                     self.w_mu_shared_[sp, dd], self.w_var_shared_[sp, dd],
                     self.w_mu0_shared_[sp, dd], self.w_var0_shared_[sp, dd])
-            a = self.lambda_a_[dd, active]
-            b = self.lambda_b_[dd, active]
-            a0 = self.lambda_a0_mod_[dd].expand_as(a)
-            b0 = self.lambda_b0_mod_[dd].expand_as(b)
-            val -= self._gamma_kl_rate(a, b, a0, b0)
+            if self.target_type_[dd] == 'gaussian':
+                a = self.lambda_a_[dd, active]
+                b = self.lambda_b_[dd, active]
+                a0 = self.lambda_a0_mod_[dd].expand_as(a)
+                b0 = self.lambda_b0_mod_[dd].expand_as(b)
+                val -= self._gamma_kl_rate(a, b, a0, b0)
         a, b = self.v_a_.double(), self.v_b_.double()
         a0 = torch.ones_like(a)
         b0 = torch.full_like(b, float(self.alpha_))
@@ -2193,7 +2379,10 @@ class MultDPRegression:
     def fit_coordinate_ascent_structured(self, iters, verbose,
                                          weights_only=False,
                                          iteration_offset=0):
-        """Coordinate ascent for q(z) q(b|z) Gaussian random effects.
+        """Coordinate ascent for mixed Gaussian/Bernoulli targets.
+
+        Gaussian random effects use q(b|z); Bernoulli targets have fixed
+        logistic coefficients only and no subject-level random effects.
 
         All K truncated-DP components remain computationally available. There
         is no probability threshold or irreversible component death in this
@@ -2250,6 +2439,8 @@ class MultDPRegression:
             cov_elbo_after = np.nan
 
             if not weights_only:
+                if self.num_binary_targets_:
+                    self.update_w_binary_structured()
                 self.update_w_gaussian()
                 self.update_lambda()
                 # Re-optimize q(b|z) for the just-updated globals before any

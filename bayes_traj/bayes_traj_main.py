@@ -407,6 +407,8 @@ def main():
     parser.add_argument('--targets', help='Comma-separated list of target \
         names. Must appear as column names of the input data file.',
         dest='targets', metavar='<string>', required=True)
+    parser.add_argument('--binary_targets', default=None,
+        help='Comma-separated binary 0/1/NaN targets; other targets retain automatic detection.')
     parser.add_argument('--groupby', help='Column name in input data file \
         indicating those data instances that must be in the same trajectory. \
         This is typically a subject identifier (e.g. in the case of a \
@@ -603,6 +605,11 @@ def main():
     iters = int(op.iters)
     repeats = int(op.repeats)
     targets = op.targets.split(',')
+    binary_targets = ([] if op.binary_targets is None else
+                      [x.strip() for x in op.binary_targets.split(',') if x.strip()])
+    if len(binary_targets) != len(set(binary_targets)) or \
+            set(binary_targets) - set(targets):
+        raise ValueError('--binary_targets must be unique, specified target names')
     target_traj_predictors = _parse_target_predictor_specs(
         op.target_traj_predictors, targets, '--target_traj_predictors')
     target_shared_predictors = _parse_target_predictor_specs(
@@ -631,6 +638,12 @@ def main():
     print("Reading prior...")
     with open(prior, 'rb') as f:
         prior_file_info = pickle.load(f)
+
+        # Honor binary target metadata carried by a generated prior when
+        # --binary_targets is omitted, while retaining the explicit override.
+        if op.binary_targets is None:
+            binary_targets = [t for t in prior_file_info.get('binary_targets', [])
+                              if t in targets]
 
         preds_traj = get_pred_names_from_prior_info(prior_file_info)
 
@@ -731,8 +744,12 @@ def main():
             
         prior_data['alpha'] = prior_file_info['alpha']
         for (d, target) in enumerate(op.targets.split(',')):
-            prior_data['lambda_a0'][d] = prior_file_info['lambda_a0'][target]
-            prior_data['lambda_b0'][d] = prior_file_info['lambda_b0'][target]            
+            # Binary likelihoods have no Gaussian residual precision.
+            # Retain finite neutral placeholders for older binary prior files.
+            a0 = prior_file_info['lambda_a0'][target]
+            b0 = prior_file_info['lambda_b0'][target]
+            prior_data['lambda_a0'][d] = 1.0 if a0 is None else a0
+            prior_data['lambda_b0'][d] = 1.0 if b0 is None else b0
 
             if prior_data['lambda_a'] is not None:
                 prior_data['lambda_a'][d, :] = \
@@ -1025,6 +1042,7 @@ def main():
                    target_shared_predictors=(target_shared_predictors or None),
                    target_ranef_predictors=(target_ranef_predictors or None),
                    freeze_target_names=freeze_target_names,
+                   binary_target_names=binary_targets,
                    ranef_factorization=op.ranef_factorization,
                    ranef_cov_mode=op.ranef_cov_mode,
                    ranef_cov_min_eig=op.ranef_cov_min_eig,

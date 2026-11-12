@@ -36,7 +36,7 @@ class PriorGenerator:
     """
     def __init__(self, targets, preds, ranefs=None, num_trajs=2,
                  min_num_trajs=None, max_num_trajs=None, alpha=None,
-                 shared_predictors=None):    
+                 shared_predictors=None, binary_targets=None):
         """
         """
         assert np.issubdtype(type(num_trajs), np.integer) and \
@@ -60,6 +60,9 @@ class PriorGenerator:
         
         self.targets_ = targets
         self.preds_ = preds
+        self.binary_targets_ = set(binary_targets or [])
+        if self.binary_targets_ - set(targets):
+            raise ValueError('binary_targets contains targets not in targets')
         
         self.groupby_col_ = None # Refers to input data, not input model
         self.gb_ = None
@@ -104,6 +107,7 @@ class PriorGenerator:
         self.prior_info_['R_groupby'] = None
         self.prior_info_['R_model_trajs'] = None
         self.prior_info_['R_storage_version'] = None
+        self.prior_info_['binary_targets'] = sorted(self.binary_targets_)
         # Metadata for new-target initialization.  The default preserves the
         # historical hard-MAP initialization behavior; callers may opt into
         # responsibility-weighted initialization for targets absent from the
@@ -414,6 +418,51 @@ class PriorGenerator:
             return 0.0
         return float(np.sum(weights)**2 / denom)
 
+    def _init_binary_target_from_df(self, target, traj, soft=False):
+        """Robust logistic-intercept initialization for a new binary target.
+
+        This initializes q(w), not its prior: the hyperprior is kept broad.
+        Jeffreys smoothing prevents infinite logits for rare/separated events.
+        Later variational logistic iterations learn all active predictors.
+        """
+        if not self._selected_model_traj(traj):
+            return
+        if self.df_traj_data_ is None:
+            return
+        vals = pd.to_numeric(self.df_traj_data_[target], errors='coerce').to_numpy()
+        if soft:
+            weights = pd.to_numeric(self.df_traj_data_[f'traj_{traj}'],
+                                    errors='coerce').to_numpy(dtype=float)
+        else:
+            weights = (self.df_traj_data_['traj'].to_numpy() == traj).astype(float)
+        valid = np.isfinite(vals) & np.isfinite(weights) & (weights > 0)
+        if np.any(~np.isin(vals[valid], [0.0, 1.0])):
+            raise ValueError(f'Binary target {target} has invalid values')
+        w = weights[valid]
+        n_eff = float(np.sum(w))
+        n1 = float(np.sum(w * vals[valid]))
+        self.prior_info_['new_target_init_diagnostics'].setdefault(target, {})[
+            int(traj)] = {'status': 'binary_smoothed_intercept',
+                          'n_obs': int(valid.sum()), 'weight_sum': n_eff,
+                          'weighted_successes': n1,
+                          'mode': 'soft' if soft else 'hard'}
+        if n_eff == 0:
+            return
+        prob = (n1 + 0.5) / (n_eff + 1.0)
+        logit = np.log(prob / (1.0 - prob))
+        var = min(6.25, max(0.01, 1.0 / (
+            (n_eff + 1.0) * prob * (1.0 - prob))))
+        for pred in self.preds_:
+            self.prior_info_['w_mu'][pred][target][traj] = 0.0
+            self.prior_info_['w_var'][pred][target][traj] = 6.25
+        intercept = next((p for p in self.preds_
+                          if p.lower() == 'intercept'), None)
+        if intercept is not None:
+            self.prior_info_['w_mu'][intercept][target][traj] = logit
+            self.prior_info_['w_var'][intercept][target][traj] = var
+        self.prior_info_['lambda_a'][target][traj] = 1.0
+        self.prior_info_['lambda_b'][target][traj] = 1.0
+
     def traj_prior_info_from_df_soft(self, target, traj):
         """Initialize a new target from soft source-model responsibilities.
 
@@ -429,6 +478,8 @@ class PriorGenerator:
         target likelihood.
         """
         assert self.df_traj_data_ is not None, "df_traj_data_ is None"
+        if target in self.binary_targets_:
+            return self._init_binary_target_from_df(target, traj, soft=True)
 
         # Components that have zero prior population mass are deliberately left
         # uninitialized.  MultDPRegression.init_traj_params() will draw their
@@ -530,12 +581,10 @@ class PriorGenerator:
 
         new_targets = [t for t in self.targets_ if t not in self.mm_.target_names_]
         for target in new_targets:
-            if self.df_data_ is not None:
-                vals = pd.to_numeric(self.df_data_[target], errors='coerce').dropna().values
-                if vals.size and set(np.unique(vals)).issubset({0.0, 1.0}):
-                    raise ValueError(
-                        '--vague_new_target_priors currently supports continuous '
-                        f'new targets only; {target} appears binary')
+            if target in self.binary_targets_:
+                # New binary targets already have broad logistic coefficient
+                # priors and no residual Gamma precision to regularize.
+                continue
             self.prior_info_['lambda_a0'][target] = float(lambda_a0)
             self.prior_info_['lambda_b0'][target] = float(lambda_b0)
             for pred in self.preds_:
@@ -572,6 +621,9 @@ class PriorGenerator:
         if self.new_target_init_mode_ == 'soft' and \
            self._is_new_model_target(target):
             return self.traj_prior_info_from_df_soft(target, traj)
+
+        if target in self.binary_targets_ and self._is_new_model_target(target):
+            return self._init_binary_target_from_df(target, traj, soft=False)
 
         indices = self.df_traj_data_['traj'].values == traj
 
@@ -999,8 +1051,22 @@ class PriorGenerator:
             self.prior_info_['w_var0'][target][m] = np.var(samples, 0)[i]
 
     def prior_info_from_df(self, target):
-        """
-        """
+        """Select new-target hyperpriors by likelihood family."""
+        if target in self.binary_targets_:
+            vals = pd.to_numeric(self.df_data_[target], errors='coerce').dropna().values
+            if vals.size and not set(np.unique(vals)).issubset({0.0, 1.0}):
+                raise ValueError(f'Binary target {target} must contain only 0/1/NaN')
+            # Default prior for a new target, not a plug-in logistic regression
+            # fit to the same outcomes: use vague Normal(0, 2.5**2).
+            self.prior_info_['lambda_a0'][target] = 1.0
+            self.prior_info_['lambda_b0'][target] = 1.0
+            for pred in self.preds_:
+                self.prior_info_['w_mu0'][target][pred] = 0.0
+                self.prior_info_['w_var0'][target][pred] = 6.25
+            for pred in self.shared_predictors_:
+                self.prior_info_['w_mu0_shared'][target][pred] = 0.0
+                self.prior_info_['w_var0_shared'][target][pred] = 6.25
+            return
         nonnan_ids = ~np.isnan(self.df_data_[target].values)
         if set(self.df_data_[target].values[nonnan_ids]).issubset({1.0, 0.0}):
             self.prior_info_from_df_binary(target)
@@ -1024,6 +1090,9 @@ def main():
         default=None)
     parser.add_argument('--targets', help='Comma-separated list of target names',
         dest='targets', type=str, default=None)
+    parser.add_argument('--binary_targets', default=None,
+        help='Comma-separated 0/1/NaN target names. New binary targets get '
+             'broad Normal coefficient priors and smoothed intercept initialization.')
     parser.add_argument('--out_file', help='Output (pickle) file that will \
         contain the prior', dest='out_file', type=str, default=None)
     parser.add_argument('--tar_resid', help='Use this flag to specify the residual \
@@ -1107,6 +1176,10 @@ def main():
     
     preds = op.preds.split(',')
     targets = op.targets.split(',')
+    binary_targets = [] if op.binary_targets is None else [
+        x.strip() for x in op.binary_targets.split(',') if x.strip()]
+    if len(binary_targets) != len(set(binary_targets)):
+        raise ValueError('Duplicate binary target names')
 
     shared_predictors = []
     if op.shared_preds is not None:
@@ -1123,7 +1196,8 @@ def main():
             "alpha  must be a positive real value"
         
     pg = PriorGenerator(targets, preds, ranefs, alpha=op.alpha,
-                        shared_predictors=shared_predictors)
+                         shared_predictors=shared_predictors,
+                         binary_targets=binary_targets)
     pg.new_target_init_mode_ = op.new_target_init
     pg.prior_info_['new_target_init_mode'] = op.new_target_init
     
