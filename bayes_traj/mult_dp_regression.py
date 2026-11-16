@@ -2573,6 +2573,10 @@ class MultDPRegression:
                     f"E[Kocc] {occ['expected_occupied_k']:.2f}, "
                     f"MAPK {occ['map_occupied_k']}")
 
+                #torch.set_printoptions(precision=2)
+                #print(f"iter {inc}, {torch.sum(self.R_, dim=0).numpy()}")
+
+                
             global_iter = int(iteration_offset + inc)
             strategy = getattr(self, 'ranef_cov_strategy_', self.ranef_cov_mode_)
             stage = getattr(self, 'ranef_cov_stage_', self.ranef_cov_mode_)
@@ -2673,7 +2677,7 @@ class MultDPRegression:
                     self, 'parameter_converged_', False)),
                 'fit_complete': bool(getattr(self, 'fit_complete_', False)),
             })
-
+            
     def update_v(self):
         """Updates the parameters of the Beta distributions for latent
         variable 'v' in the variational approximation.
