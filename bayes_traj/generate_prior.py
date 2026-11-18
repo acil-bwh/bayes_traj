@@ -1244,6 +1244,10 @@ def main():
         pg.set_data(pd.read_csv(op.in_data), op.groupby)
 
     pg.compute_prior_info()
+    # Explicit --alpha must take precedence over data-derived alpha.
+    # This is important when extending a previously fitted trajectory model.
+    if op.alpha is not None:
+        pg.prior_info_['alpha'] = float(op.alpha)
     if op.vague_new_target_priors:
         pg.apply_vague_new_target_priors(
             coef_sd=op.vague_new_target_coef_sd,
