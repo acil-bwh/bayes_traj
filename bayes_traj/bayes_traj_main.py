@@ -524,6 +524,14 @@ def main():
         help='Exact shared-across-trajectory predictor set for one target. '
              'A predictor may be shared for one target and trajectory-specific '
              'for another target.')
+    parser.add_argument('--random_only_predictors', default=None,
+        metavar='PRED1,PRED2',
+        help='Predictors in the prior design matrix that act ONLY as random '
+             'effects, never as trajectory-specific or shared fixed effects. '
+             'They must be named in the prior random-effect mask (--ranefs) '
+             'and are supported only with --ranef_factorization structured. '
+             'For example, time_since_baseline_sc can be a random slope '
+             'without a class-specific elapsed-time fixed slope.')
     parser.add_argument('--target_ranefs', action='append', default=None,
         metavar='TARGET:PRED1,PRED2',
         help='Exact random-effect predictor set for one target in structured '
@@ -616,6 +624,8 @@ def main():
         op.target_shared_predictors, targets, '--target_shared_predictors')
     target_ranef_predictors = _parse_target_predictor_specs(
         op.target_ranefs, targets, '--target_ranefs')
+    random_only_predictors = ([] if op.random_only_predictors is None else
+        [x.strip() for x in op.random_only_predictors.split(',') if x.strip()])
     freeze_target_names = [] if op.freeze_targets is None else [
         x for x in op.freeze_targets.split(',') if x != '']
     unknown_frozen = sorted(set(freeze_target_names) - set(targets))
@@ -1041,6 +1051,7 @@ def main():
                    target_traj_predictors=(target_traj_predictors or None),
                    target_shared_predictors=(target_shared_predictors or None),
                    target_ranef_predictors=(target_ranef_predictors or None),
+                   random_only_predictors=(random_only_predictors or None),
                    freeze_target_names=freeze_target_names,
                    binary_target_names=binary_targets,
                    ranef_factorization=op.ranef_factorization,

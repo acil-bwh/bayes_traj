@@ -364,6 +364,8 @@ class MultDPRegression:
             getattr(mm, 'target_shared_predictor_mask_', None))
         self.target_ranef_predictor_mask_ = copy.deepcopy(
             getattr(mm, 'target_ranef_predictor_mask_', None))
+        self.random_only_predictor_names_ = copy.deepcopy(
+            getattr(mm, 'random_only_predictor_names_', []))
         self.freeze_target_names_ = copy.deepcopy(
             getattr(mm, 'freeze_target_names_', []))
         self.frozen_target_mask_ = copy.deepcopy(
@@ -537,7 +539,8 @@ class MultDPRegression:
   
     def _set_predictor_partition(self, predictor_names,
         shared_predictor_names=None, target_names=None,
-        target_traj_predictors=None, target_shared_predictors=None):
+        target_traj_predictors=None, target_shared_predictors=None,
+        random_only_predictors=None):
         """Configure target-specific fixed-effect roles.
 
         Backward-compatible default
@@ -555,6 +558,12 @@ class MultDPRegression:
         inactive for that target. A predictor may therefore be shared for one
         target and trajectory-specific for another. The intercept may not be
         shared.
+
+        random_only_predictors, if supplied, is a set of columns present in X
+        and the configured random-effect covariance, but excluded from BOTH
+        shared and trajectory-specific fixed-effect designs for every target.
+        This allows e.g. an enrollment-time random slope with an attained-age
+        fixed trajectory. It requires structured random-effect inference.
         """
         self.predictor_names_ = list(predictor_names)
         if target_names is None:
@@ -570,6 +579,25 @@ class MultDPRegression:
             raise ValueError('shared_predictor_names contains duplicates')
 
         pred_set = set(self.predictor_names_)
+        random_only_predictors = list(random_only_predictors or [])
+        if len(random_only_predictors) != len(set(random_only_predictors)):
+            raise ValueError('random_only_predictors contains duplicates')
+        unknown_random_only = sorted(set(random_only_predictors) - pred_set)
+        if unknown_random_only:
+            raise ValueError('Unknown random-only predictors: ' +
+                             str(unknown_random_only))
+        if any(p.lower() == 'intercept' for p in random_only_predictors):
+            raise ValueError('Intercept must remain a fixed trajectory predictor')
+        self.random_only_predictor_names_ = list(random_only_predictors)
+        random_only_set = set(random_only_predictors)
+        # The current prior format stores random-effect coordinates among its
+        # trajectory predictor slots. Treating a globally shared prior slot
+        # as random-only would silently misalign shared hyperpriors.
+        if random_only_set.intersection(shared_predictor_names):
+            raise ValueError(
+                'Random-only predictors must be listed among the prior '
+                'trajectory predictors, not its shared predictors: ' +
+                str(sorted(random_only_set.intersection(shared_predictor_names))))
         missing = [x for x in shared_predictor_names if x not in pred_set]
         if missing:
             raise ValueError('Shared predictors not in predictor_names: ' + str(missing))
@@ -602,10 +630,16 @@ class MultDPRegression:
             if explicit:
                 traj_names = list(target_traj_predictors.get(target, []))
                 shared_names = list(target_shared_predictors.get(target, []))
+                conflict = random_only_set.intersection(traj_names + shared_names)
+                if conflict:
+                    raise ValueError(
+                        f'Random-only predictors cannot also be fixed effects '
+                        f'for target {target}: {sorted(conflict)}')
             else:
-                shared_names = list(shared_predictor_names)
+                shared_names = [x for x in shared_predictor_names
+                                if x not in random_only_set]
                 traj_names = [x for x in self.predictor_names_
-                              if x not in legacy_shared]
+                              if x not in legacy_shared and x not in random_only_set]
 
             if len(traj_names) != len(set(traj_names)):
                 raise ValueError(f'Duplicate trajectory predictors for target {target}')
@@ -862,13 +896,17 @@ class MultDPRegression:
                 wk_sum = torch.sum(wk)
                 if wk_sum <= 0:
                     continue
+                fixed_ids = set(self._traj_ids_for_target(dd).tolist())
                 for ri in ranef_ids:
+                    # Recentring a random-only predictor with no matching
+                    # class-specific fixed coefficient would change the model
+                    # mean. Structured inference never calls this method, but
+                    # preserve the invariant in the legacy helper as well.
+                    if ri not in fixed_ids:
+                        continue
                     delta = torch.sum(wk * self.u_mu_[:, dd, kk, ri]) / wk_sum
                     self.u_mu_[:, dd, kk, ri] -= delta
-                    # Only a trajectory-specific fixed coefficient can absorb
-                    # the centering shift.
-                    if ri in set(self._traj_ids_for_target(dd).tolist()):
-                        self.w_mu_[ri, dd, kk] += delta
+                    self.w_mu_[ri, dd, kk] += delta
 
     def fit(self, target_names, predictor_names, df, groupby=None, iters=100,
             R=None, traj_probs=None, traj_probs_weight=None, v_a=None,
@@ -877,7 +915,7 @@ class MultDPRegression:
             w_mu0_override=None, w_var0_override=None, w_mu_fixed=None,
             shared_predictor_names=None, target_traj_predictors=None,
             target_shared_predictors=None, target_ranef_predictors=None,
-            freeze_target_names=None,
+            random_only_predictors=None, freeze_target_names=None,
             ranef_factorization='mean_field',
             ranef_cov_mode='fixed', ranef_cov_min_eig=1e-8,
             structured_tol_elbo_rel=None, structured_tol_r=1e-5,
@@ -1089,6 +1127,9 @@ class MultDPRegression:
         if ranef_factorization == 'mean_field' and target_ranef_predictors is not None:
             raise NotImplementedError(
                 'target-specific random-effect masks require structured factorization')
+        if random_only_predictors and ranef_factorization != 'structured':
+            raise ValueError(
+                'random-only predictors require structured random-effect inference')
 
         self.ranef_factorization_ = ranef_factorization
         self.ranef_cov_strategy_ = ranef_cov_mode
@@ -1132,7 +1173,8 @@ class MultDPRegression:
             shared_predictor_names=shared_predictor_names,
             target_names=target_names,
             target_traj_predictors=target_traj_predictors,
-            target_shared_predictors=target_shared_predictors)
+            target_shared_predictors=target_shared_predictors,
+            random_only_predictors=random_only_predictors)
 
         assert self.w_mu0_.shape[0] == self.X_.shape[1], \
           "Dimension mismatch between mu_ and X_"
@@ -1143,6 +1185,17 @@ class MultDPRegression:
         self.M_ = self.X_.shape[1]
         self.D_ = self.Y_.shape[1]
         self._configure_target_random_effects(target_ranef_predictors)
+
+        # A random-only column must genuinely be backed by a subject-level
+        # random effect in at least one target. Never silently turn it into
+        # a discarded column when the prior's ranef mask is absent.
+        for name in self.random_only_predictor_names_:
+            idx = self.predictor_names_.index(name)
+            if not np.any(self.target_ranef_predictor_mask_[:, idx]):
+                raise ValueError(
+                    f'Random-only predictor {name!r} is not enabled as a random '
+                    'effect for any target; check prior --ranefs and '
+                    '--target_ranefs')
 
         self.num_binary_targets_ = 0
         explicitly_binary = set(binary_target_names or [])
